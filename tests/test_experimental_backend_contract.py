@@ -2,7 +2,7 @@
 
 import torch
 
-from cutilereduce.experimental import Add, FoldMaps, FoldOperator, FoldSpec, StructuredValue, TensorSpec
+from cutilereduce.experimental import Add, FoldSpec, TensorSpec, fold
 from cutilereduce.experimental.backends.cpu.schedule import CpuTarget
 from cutilereduce.experimental.planning.analysis import ScheduleCandidate
 from cutilereduce.experimental.backends.cpu.backend import CpuBackend
@@ -10,8 +10,11 @@ from cutilereduce.experimental.planning.driver import analyze, compile_report, t
 
 
 def operator():
-    return FoldOperator(FoldSpec({"x": TensorSpec(("b", "r"))}, ("b",), ("r",)),
-                        Add(), FoldMaps(lambda ctx, x: StructuredValue({"value": x["x"]})))
+    @fold(spec=FoldSpec({"x": TensorSpec(("b", "r"))}, ("b",), ("r",)), algebra=Add())
+    def op(x):
+        return x["x"]
+
+    return op
 
 
 def test_shared_driver_realizes_and_compiles_selected_candidate(monkeypatch):
@@ -51,73 +54,130 @@ def test_cutile_adapter_realizes_without_device():
     assert implementation.backward.program is report.program.program
 
 
-def test_new_backend_reuses_bound_ir_costing_without_planner_changes():
+def test_new_backend_reuses_primitive_ir_costing_without_planner_changes():
     from types import SimpleNamespace
     from dataclasses import replace
     from cutilereduce.experimental.api import compile
     from cutilereduce.experimental.planning.analysis import BackendModel
-    from cutilereduce.experimental.planning.backend import BackendProgram, Implementation, BoundExecution
-    from cutilereduce.experimental.planning.bound import (
-        BoundPlan, BoundStage, BoundBinding, BoundLeaf, BoundLoop,
-        BoundIteration, BoundLoopKind, BoundStorage,
+    from cutilereduce.experimental.planning.backend import BackendProgram, Implementation
+    from cutilereduce.experimental.planning.primitives import (
+        FoldMode,
+        MapFoldStage,
+        MapStage,
+        PrimitivePlan,
     )
-    from cutilereduce.experimental.planning.templates import (
-        build_schedule_space, Iteration, MapFoldRegion, RegionCall, FoldTopology,
-    )
+    from cutilereduce.experimental.planning.scheduled import ScheduledAxis
+    from cutilereduce.experimental.planning.templates import build_schedule_space
     from cutilereduce.experimental.planning.ssa import SpecializedSchedule
 
     class PythonSumBackend:
         def specialize(self, program, hardware, *, sizes):
-            target = BackendModel("python-sum-test", workers=1,
-                supported_forward_families=("python_serial",), tile_choices=(2,),
+            target = BackendModel(
+                "python-sum-test",
+                workers=1,
+                supported_forward_families=("python_serial",),
+                tile_choices=(2,),
                 extra_parameter_domains={"items_per_chunk": (2, 4)},
-                contraction_flops_per_second=1e9, scalar_ops_per_second=1e9,
-                transcendental_ops_per_second=1e8, bytes_per_second=1e9)
+                contraction_flops_per_second=1e9,
+                scalar_ops_per_second=1e9,
+                transcendental_ops_per_second=1e8,
+                bytes_per_second=1e9,
+            )
             space = build_schedule_space(program)
-            space = replace(space, forward=(replace(space.forward[0], name="python_serial"),))
-            return BackendProgram(program, hardware, target, space, tuple(sizes.items()))
+            space = replace(
+                space, forward=(replace(space.forward[0], name="python_serial"),)
+            )
+            return BackendProgram(
+                program, hardware, target, space, tuple(sizes.items())
+            )
 
         def realize(self, prepared, candidate):
             params = dict(candidate.parameters)
             sizes = dict(prepared.sizes)
             grain = params["items_per_chunk"]
-            loop = BoundLoop(BoundIteration(Iteration("r", "chunk", "chunks", "r_chunk"),
-                sizes["r"], grain, (sizes["r"] + grain - 1) // grain, BoundLoopKind.SERIAL),
-                BoundLeaf(MapFoldRegion()), "carrier_fold", FoldTopology.ONLINE)
-            tiles = tuple((a, params[f"tile.{a}"]) for a in sizes)
-            stages = (BoundStage("map", (BoundBinding("global_execution", loop, BoundStorage.MATERIALIZED),), tiles),
-                      BoundStage("project", (BoundBinding("output", BoundLeaf(RegionCall("project_output", ("global_execution",))),
-                                                          BoundStorage.MATERIALIZED),), tiles))
+            batch_axes = (ScheduledAxis("b", params["tile.b"], sizes["b"]),)
+            fold_axis = ScheduledAxis("r", grain, sizes["r"])
+            stages = (
+                MapFoldStage(
+                    name="map_fold",
+                    region="map_fold_combine",
+                    batch_axes=batch_axes,
+                    fold_axis=fold_axis,
+                    mode=FoldMode.ONLINE,
+                    save_carrier=True,
+                ),
+                MapStage(
+                    name="project_output",
+                    region="project_output",
+                    axes=batch_axes,
+                    context_tiles=(("b", params["tile.b"]), ("r", grain)),
+                    reads_carrier=True,
+                ),
+            )
+            plan = PrimitivePlan(stages=stages, sizes=prepared.sizes)
             template = prepared.schedule_space.forward[0]
-            bound = BoundPlan(template, prepared.sizes, SimpleNamespace(name="python-sum"), stages, ())
-            specialized = SpecializedSchedule(prepared.program, template, prepared.hardware,
-                                             prepared.sizes, candidate.parameters, bound)
-            return Implementation(prepared, candidate, specialized, execution=BoundExecution(bound, None, None))
+            specialized = SpecializedSchedule(
+                prepared.program,
+                template,
+                prepared.hardware,
+                prepared.sizes,
+                candidate.parameters,
+                plan,
+            )
+            return Implementation(
+                prepared, candidate, specialized, execution=plan
+            )
 
         def compile(self, implementation):
-            stage = implementation.execution.forward.forward[0]
-            grain = stage.bindings[0].expression.iteration.grain
-            batch_tile = dict(stage.tile_sizes)["b"]
+            assert implementation.execution is not None
+            map_fold = implementation.execution.stages[0]
+            assert isinstance(map_fold, MapFoldStage)
+            grain = map_fold.fold_axis.tile
+            batch_tile = map_fold.batch_axes[0].tile
+
             def run(x):
                 pieces = []
                 for b in range(0, x.shape[0], batch_tile):
-                    tile = x[b:b + batch_tile]
+                    tile = x[b : b + batch_tile]
                     state = torch.zeros(tile.shape[0], dtype=x.dtype)
                     for r in range(0, x.shape[1], grain):
-                        state = state + tile[:, r:r + grain].sum(-1)
+                        state = state + tile[:, r : r + grain].sum(-1)
                     pieces.append(state)
                 return torch.cat(pieces)
+
             return run
+
+        def execution_adapter(self):
+            raise NotImplementedError
 
     backend = PythonSumBackend()
     hardware = SimpleNamespace(name="python")
-    candidate = ScheduleCandidate("python_serial", (("tile.b", 2), ("tile.r", 2), ("items_per_chunk", 4)))
-    report = analyze(operator(), {"b": 4, "r": 8}, backend=backend, hardware=hardware, candidates=[candidate])
+    candidate = ScheduleCandidate(
+        "python_serial", (("tile.b", 2), ("tile.r", 2), ("items_per_chunk", 4))
+    )
+    report = analyze(
+        operator(),
+        {"b": 4, "r": 8},
+        backend=backend,
+        hardware=hardware,
+        candidates=[candidate],
+    )
     assert report.sweep.estimates[0].accepted
     assert report.sweep.estimates[0].cost.work.total > 0
-    generated = analyze(operator(), {"b": 4, "r": 8}, backend=backend, hardware=hardware)
-    assert {dict(e.candidate.parameters)["items_per_chunk"] for e in generated.sweep.estimates} == {2, 4}
-    result = compile(operator(), {"b": 4, "r": 8}, backend=backend, hardware=hardware, candidate=candidate)
+    generated = analyze(
+        operator(), {"b": 4, "r": 8}, backend=backend, hardware=hardware
+    )
+    assert {
+        dict(e.candidate.parameters)["items_per_chunk"]
+        for e in generated.sweep.estimates
+    } == {2, 4}
+    result = compile(
+        operator(),
+        {"b": 4, "r": 8},
+        backend=backend,
+        hardware=hardware,
+        candidate=candidate,
+    )
     x = torch.randn(4, 8)
     torch.testing.assert_close(result(x), x.sum(-1))
 
@@ -166,9 +226,11 @@ def test_public_compile_and_tune_native_training(tmp_path):
 
 def test_forward_only_compilation_does_not_advertise_traced_backward():
     from cutilereduce.experimental.backends.cpu.runtime import CompiledCpuFold
+    from cutilereduce.experimental.planning.primitives import PrimitivePlan
     prepared = CpuBackend().specialize(operator().lower(), CpuTarget("test", 1, 32, 64), sizes={"b": 4, "r": 8})
     candidate = ScheduleCandidate("online", (("tile.b", 4), ("tile.r", 8)))
     implementation = CpuBackend().realize(prepared, candidate)
-    compiled = CompiledCpuFold(None, prepared.program, implementation.execution.forward, {}, 0)
+    assert isinstance(implementation.execution, PrimitivePlan)
+    compiled = CompiledCpuFold(None, prepared.program, implementation.metadata.forward_scheduled, {}, 0)
     assert prepared.program.embed_output_vjp is not None
     assert not compiled.supports_backward

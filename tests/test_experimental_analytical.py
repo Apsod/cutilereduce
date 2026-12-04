@@ -8,7 +8,8 @@ import pytest
 import torch
 
 from cutilereduce.core.poly import Polynomial
-from cutilereduce.experimental import Add, Affine, FoldMaps, FoldOperator, FoldSpec, StructuredValue, TensorSpec
+from cutilereduce.experimental import Add, Affine, FoldMaps, FoldOperator, FoldSpec, TensorSpec
+from cutilereduce.experimental.algebra.add import ScalarRecord
 from cutilereduce.experimental.planning.analysis import BackendModel, PlanningProblem, ScheduleCandidate
 from cutilereduce.experimental.ir.cost import analyze_region
 from cutilereduce.experimental.backends.cpu.tuning import compile_cpu_candidate
@@ -20,7 +21,7 @@ from cutilereduce.experimental.backends.cpu.schedule import CpuTarget
 def add_operator():
     return FoldOperator(
         FoldSpec({"x": TensorSpec(("b", "r"))}, ("b",), ("r",)),
-        Add(), FoldMaps(lambda ctx, inputs: StructuredValue({"value": inputs["x"]})),
+        Add(), FoldMaps(lambda inputs: inputs["x"]),
     )
 
 
@@ -91,8 +92,8 @@ def test_storage_limits_rejection_records_and_json(tmp_path):
 def test_prefix_compatibility_and_saved_storage():
     algebra = Affine(("d",))
     spec = FoldSpec({"scale": TensorSpec(("b", "r")), "value": TensorSpec(("b", "r", "d"))}, ("b",), ("r",))
-    op = FoldOperator(spec, algebra, FoldMaps(lambda ctx, x: algebra.value(
-        acting=StructuredValue({"value": x["scale"]}), payload=StructuredValue({"value": x["value"]}))))
+    op = FoldOperator(spec, algebra, FoldMaps(lambda x: algebra.value(
+        acting=ScalarRecord(value=x["scale"]), payload=ScalarRecord(value=x["value"]))))
     p = PlanningProblem(op.lower(), target(), {"b": 2, "r": 9, "d": 3})
     params = {"tile.b": 1, "tile.r": 2, "partition_count": 3}
     with pytest.raises(ValueError, match="artifacts"):

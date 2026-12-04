@@ -17,9 +17,26 @@ from .tuning import program_fingerprint, target_fingerprint
 
 
 @dataclass(frozen=True)
+class ExecutionRepresentation:
+    carrier: tuple
+    checkpoint_partitions: int | None = None
+
+    @property
+    def requires_checkpoints(self) -> bool:
+        return self.checkpoint_partitions is not None
+
+
+@dataclass(frozen=True)
 class Artifact:
     name: str
-    representation: tuple
+    representation: tuple | ExecutionRepresentation
+
+    @property
+    def requires_checkpoints(self) -> bool:
+        return (
+            isinstance(self.representation, ExecutionRepresentation)
+            and self.representation.requires_checkpoints
+        )
 
 
 @dataclass(frozen=True)
@@ -119,16 +136,6 @@ def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
         ),
     )
     outputs = Artifact("outputs", signature(program.project_output))
-    execution = Artifact(
-        "execution",
-        (
-            layout,
-            signature(program.map_fold),
-            ("checkpoints", p["partition_count"])
-            if program.requires_prefix and candidate.backward
-            else (),
-        ),
-    )
     cotangents = Artifact("cotangents", outputs.representation)
     forward_params = tuple((f"tile.{a}", p[f"tile.{a}"]) for a in axes)
     if candidate.family.startswith("partial"):
@@ -138,7 +145,7 @@ def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
         "forward",
         (namespace_key, "forward", candidate.family, forward_params),
         (inputs,),
-        (outputs, execution) if candidate.backward else (outputs,),
+        (outputs,),
         forward_params,
         candidate,
     )
@@ -155,12 +162,13 @@ def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
     )
     # Embed does not consume checkpoints; declare the carrier-only contract so
     # checkpoint layout cannot unnecessarily multiply embed implementations.
-    carrier = Artifact("carrier", (layout, signature(program.map_fold)))
+    carrier_repr = (layout, signature(program.map_fold))
+    carrier = Artifact("carrier", carrier_repr)
     execution = Artifact(
         "execution",
-        (
-            carrier.representation,
-            ("checkpoints", p["partition_count"]) if program.requires_prefix else (),
+        ExecutionRepresentation(
+            carrier_repr,
+            p["partition_count"] if program.requires_prefix else None,
         ),
     )
     forward = Stage(

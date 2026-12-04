@@ -234,10 +234,12 @@ def test_native_stages_validate_and_compose_training(kind, tmp_path):
         FoldOperator,
         FoldSpec,
         FoldMaps,
-        StructuredValue,
         TensorSpec,
         tune,
     )
+    from cutilereduce.experimental.algebra.add import ScalarRecord
+    from cutilereduce.experimental.algebra.lws import LWSFactor
+    from cutilereduce.experimental.ir import contract
     from cutilereduce.experimental.backends.cpu.backend import CpuBackend
     from cutilereduce.experimental.backends.cpu.schedule import CpuTarget
     from cutilereduce.experimental.planning.tuning import load_candidate
@@ -258,13 +260,11 @@ def test_native_stages_validate_and_compose_training(kind, tmp_path):
             spec,
             LogWeightedSum(("dv",)),
             FoldMaps(
-                lambda ctx, x: StructuredValue(
-                    {
-                        "log_weight": ctx.contract(x["q"], x["k"], over=("dqk",)),
-                        "value": x["v"],
-                    }
+                lambda x: LWSFactor(
+                    log_weight=contract(x["q"], x["k"], over=("dqk",)),
+                    value=x["v"],
                 ),
-                lambda ctx, x: StructuredValue({"value": x["value"]}),
+                lambda x: x.value,
             ),
         )
 
@@ -299,11 +299,11 @@ def test_native_stages_validate_and_compose_training(kind, tmp_path):
             spec,
             algebra,
             FoldMaps(
-                lambda ctx, x: algebra.value(
-                    acting=StructuredValue({"value": x["scale"]}),
-                    payload=StructuredValue({"value": x["payload"]}),
+                lambda x: algebra.value(
+                    acting=ScalarRecord(value=x["scale"]),
+                    payload=ScalarRecord(value=x["payload"]),
                 ),
-                lambda ctx, x: StructuredValue({"value": x["payload"]["value"]}),
+                lambda x: x["payload"].value,
             ),
         )
 

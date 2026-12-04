@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
+from typing import Any
 
 from cutilereduce.experimental.compiler.operator import FoldProgram
 from cutilereduce.experimental.planning.accounting import contribution_ownership, _positive, ceildiv
@@ -88,8 +89,8 @@ class ScheduledAxis:
     """A disjoint tiling of one logical axis."""
 
     axis: str
-    tile: int
-    extent: int
+    tile: Any
+    extent: Any
 
     def __post_init__(self) -> None:
         if not self.axis:

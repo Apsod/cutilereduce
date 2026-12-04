@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .add import ScalarRecord
 from .base import (
     FinalizeContext,
     FoldAlgebra,
@@ -9,157 +10,155 @@ from .base import (
     StructuredValue,
     TensorField,
     TensorStructure,
+    record,
 )
 from .lws import LogWeightedMonoid
-from ..ir import TensorBuilder
+from ..ir import (
+    TensorValue,
+    constant,
+    exp,
+    full,
+    log,
+    reduce_max,
+    reduce_sum,
+    where,
+)
 
 
-class LogAddExpMonoid(Monoid[StructuredValue]):
+@record
+class LSEExecutionState(StructuredValue):
+    maximum: TensorValue
+    normalizer: TensorValue
+
+
+class LogAddExpMonoid(Monoid[ScalarRecord]):
     commutative = True
 
     def __init__(self, dtype: str = "float32"):
         self.dtype = dtype
-        self.structure = TensorStructure({"value": TensorField(dtype=dtype)})
+        self.structure = TensorStructure(
+            {"value": TensorField(dtype=dtype)}, record_type=ScalarRecord
+        )
 
-    def identity(self, ctx: TensorBuilder) -> StructuredValue:
-        return StructuredValue({"value": ctx.constant(float("-inf"), self.dtype)})
+    def identity(self) -> ScalarRecord:
+        return ScalarRecord(value=constant(float("-inf"), self.dtype))
 
-    def combine(
-        self,
-        ctx: TensorBuilder,
-        left: StructuredValue,
-        right: StructuredValue,
-    ) -> StructuredValue:
+    def combine(self, left: ScalarRecord, right: ScalarRecord) -> ScalarRecord:
         self.validate(left, label="left logaddexp value")
         self.validate(right, label="right logaddexp value")
-        maximum = ctx.where(
-            ctx.compare("greater", left["value"], right["value"]),
-            left["value"],
-            right["value"],
-        )
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        normalizer = ctx.where(
+        maximum = where(left.value > right.value, left.value, right.value)
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        normalizer = where(
             nonempty,
-            ctx.exp(left["value"] - safe_maximum)
-            + ctx.exp(right["value"] - safe_maximum),
-            ctx.constant(1.0, self.dtype),
+            exp(left.value - safe_maximum) + exp(right.value - safe_maximum),
+            constant(1.0, self.dtype),
         )
-        return StructuredValue(
-            {
-                "value": ctx.where(
-                    nonempty,
-                    maximum + ctx.log(normalizer),
-                    ctx.constant(float("-inf"), self.dtype),
-                )
-            }
+        return ScalarRecord(
+            value=where(
+                nonempty,
+                maximum + log(normalizer),
+                constant(float("-inf"), self.dtype),
+            )
         )
 
     def lower_fold(
         self,
-        ctx: TensorBuilder,
-        values: StructuredValue,
+        values: ScalarRecord,
         *,
         fold_axes: tuple[str, ...],
-    ) -> StructuredValue:
+        domain_valid: TensorValue | None = None,
+    ) -> ScalarRecord | None:
+        if domain_valid is not None:
+            return None
         self.validate(values, label="logaddexp values")
-        maximum = ctx.reduce("max", values["value"], fold_axes)
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        normalizer = ctx.reduce(
-            "sum",
-            ctx.where(
+        maximum = reduce_max(values.value, fold_axes)
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        normalizer = reduce_sum(
+            where(
                 nonempty,
-                ctx.exp(values["value"] - safe_maximum),
-                ctx.full(values["value"].axes, 0.0, self.dtype),
+                exp(values.value - safe_maximum),
+                full(values.value.axes, 0.0, self.dtype),
             ),
             fold_axes,
         )
-        return StructuredValue(
-            {
-                "value": ctx.where(
-                    nonempty,
-                    maximum + ctx.log(normalizer),
-                    ctx.constant(float("-inf"), self.dtype),
-                )
-            }
+        return ScalarRecord(
+            value=where(
+                nonempty,
+                maximum + log(normalizer),
+                constant(float("-inf"), self.dtype),
+            )
         )
 
 
-class LSEExecutionMonoid(Monoid[StructuredValue]):
+class LSEExecutionMonoid(Monoid[LSEExecutionState]):
     commutative = True
 
     def __init__(self, dtype: str = "float32"):
         self.dtype = dtype
         scalar = TensorField(dtype=dtype)
-        self.structure = TensorStructure({"maximum": scalar, "normalizer": scalar})
+        self.structure = TensorStructure(
+            {"maximum": scalar, "normalizer": scalar},
+            record_type=LSEExecutionState,
+        )
 
-    def identity(self, ctx: TensorBuilder) -> StructuredValue:
-        return StructuredValue(
-            {
-                "maximum": ctx.constant(float("-inf"), self.dtype),
-                "normalizer": ctx.constant(0.0, self.dtype),
-            }
+    def identity(self) -> LSEExecutionState:
+        return LSEExecutionState(
+            maximum=constant(float("-inf"), self.dtype),
+            normalizer=constant(0.0, self.dtype),
         )
 
     def combine(
-        self,
-        ctx: TensorBuilder,
-        left: StructuredValue,
-        right: StructuredValue,
-    ) -> StructuredValue:
+        self, left: LSEExecutionState, right: LSEExecutionState
+    ) -> LSEExecutionState:
         self.validate(left, label="left LSE carrier")
         self.validate(right, label="right LSE carrier")
-        maximum = ctx.where(
-            ctx.compare("greater", left["maximum"], right["maximum"]),
-            left["maximum"],
-            right["maximum"],
-        )
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        return StructuredValue(
-            {
-                "maximum": maximum,
-                "normalizer": ctx.where(
-                    nonempty,
-                    ctx.exp(left["maximum"] - safe_maximum),
-                    ctx.constant(0.0, self.dtype),
-                )
-                * left["normalizer"]
-                + ctx.where(
-                    nonempty,
-                    ctx.exp(right["maximum"] - safe_maximum),
-                    ctx.constant(0.0, self.dtype),
-                )
-                * right["normalizer"],
-            }
+        maximum = where(left.maximum > right.maximum, left.maximum, right.maximum)
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        return LSEExecutionState(
+            maximum=maximum,
+            normalizer=where(
+                nonempty,
+                exp(left.maximum - safe_maximum),
+                constant(0.0, self.dtype),
+            )
+            * left.normalizer
+            + where(
+                nonempty,
+                exp(right.maximum - safe_maximum),
+                constant(0.0, self.dtype),
+            )
+            * right.normalizer,
         )
 
     def lower_fold(
         self,
-        ctx: TensorBuilder,
-        values: StructuredValue,
+        values: LSEExecutionState,
         *,
         fold_axes: tuple[str, ...],
-    ) -> StructuredValue:
+        domain_valid: TensorValue | None = None,
+    ) -> LSEExecutionState | None:
+        if domain_valid is not None:
+            return None
         self.validate(values, label="LSE execution carriers")
-        maximum = ctx.reduce("max", values["maximum"], fold_axes)
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        normalizer = ctx.reduce(
-            "sum",
-            ctx.where(
+        maximum = reduce_max(values.maximum, fold_axes)
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        normalizer = reduce_sum(
+            where(
                 nonempty,
-                ctx.exp(values["maximum"] - safe_maximum),
-                ctx.full(values["maximum"].axes, 0.0, self.dtype),
+                exp(values.maximum - safe_maximum),
+                full(values.maximum.axes, 0.0, self.dtype),
             )
-            * values["normalizer"],
+            * values.normalizer,
             fold_axes,
         )
-        return StructuredValue({"maximum": maximum, "normalizer": normalizer})
+        return LSEExecutionState(maximum=maximum, normalizer=normalizer)
 
 
-class LogSumExp(FoldAlgebra[StructuredValue, StructuredValue, StructuredValue]):
+class LogSumExp(FoldAlgebra[ScalarRecord, LSEExecutionState, StructuredValue]):
     finalize_context = FinalizeContext.NONE
 
     def __init__(self, dtype: str = "float32"):
@@ -168,58 +167,45 @@ class LogSumExp(FoldAlgebra[StructuredValue, StructuredValue, StructuredValue]):
         self.execution = LSEExecutionMonoid(dtype)
         self.accumulator = LogWeightedMonoid({"value": scalar}, dtype)
 
-    def to_execution(
-        self, ctx: TensorBuilder, semantic: StructuredValue
-    ) -> StructuredValue:
+    def to_execution(self, semantic: ScalarRecord) -> LSEExecutionState:
         self.semantic.validate(semantic, label="LSE semantic factor")
-        value = semantic["value"]
-        return StructuredValue(
-            {
-                "maximum": value,
-                "normalizer": ctx.full(value.axes, 1.0, value.dtype),
-            }
+        value = semantic.value
+        return LSEExecutionState(
+            maximum=value,
+            normalizer=full(value.axes, 1.0, value.dtype),
         )
 
-    def to_semantic(
-        self, ctx: TensorBuilder, execution: StructuredValue
-    ) -> StructuredValue:
+    def to_semantic(self, execution: LSEExecutionState) -> ScalarRecord:
         self.execution.validate(execution, label="LSE execution carrier")
-        return StructuredValue(
-            {"value": execution["maximum"] + ctx.log(execution["normalizer"])}
-        )
+        return ScalarRecord(value=execution.maximum + log(execution.normalizer))
 
     def embed(
         self,
-        ctx: TensorBuilder,
-        execution: StructuredValue,
-        semantic_cotangent: StructuredValue,
+        execution: LSEExecutionState,
+        semantic_cotangent: ScalarRecord,
     ) -> StructuredValue:
-        semantic = self.to_semantic(ctx, execution)
+        semantic = self.to_semantic(execution)
         self.semantic.validate(semantic_cotangent, label="LSE semantic cotangent")
         return StructuredValue(
             {
-                "log_weight": -semantic["value"],
-                "value": semantic_cotangent["value"],
+                "log_weight": -semantic.value,
+                "value": semantic_cotangent.value,
             }
         )
 
     def finalize(
         self,
-        ctx: TensorBuilder,
-        factor: StructuredValue,
+        factor: ScalarRecord,
         accumulator: StructuredValue,
         *,
-        prefix: StructuredValue | None = None,
-    ) -> StructuredValue:
+        prefix: LSEExecutionState | None = None,
+    ) -> ScalarRecord:
         del prefix
         self.semantic.validate(factor, label="LSE semantic factor")
         self.accumulator.validate(accumulator, label="LSE accumulator")
-        return StructuredValue(
-            {
-                "value": ctx.exp(factor["value"] + accumulator["log_weight"])
-                * accumulator["value"]
-            }
+        return ScalarRecord(
+            value=exp(factor.value + accumulator.log_weight) * accumulator.value
         )
 
 
-__all__ = ["LSEExecutionMonoid", "LogAddExpMonoid", "LogSumExp"]
+__all__ = ["LSEExecutionMonoid", "LSEExecutionState", "LogAddExpMonoid", "LogSumExp"]

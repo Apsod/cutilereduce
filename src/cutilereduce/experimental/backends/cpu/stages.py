@@ -17,44 +17,28 @@ def stage_plan(prepared, candidate):
 
 
 def compile_stage(backend, prepared, stage):
-    from .runtime import compile_cpu, _region_arguments, _bind_results, _cpu_build_flags
+    from .codegen import CpuEmitContext, emit_cpp_embed_source
+    from .runtime import (
+        bind_results,
+        compile_cpu_implementation,
+        cpu_build_flags,
+        region_arguments,
+    )
 
     implementation = backend.realize(prepared, stage.representative)
-    registry = getattr(prepared.analytical_target.region_analyzer, "__self__", None)
+    emit_context = CpuEmitContext(backend.region_provider)
     sizes = dict(prepared.sizes)
     if stage.slot == "embed":
         from torch.utils.cpp_extension import load_inline
-        from .regions import _emit_region, program_to_region
-        from cutilereduce.experimental.ir.core import TensorProgram
 
         region = prepared.program.embed_output_vjp
-        nested, helpers = {}, []
-
-        def visit(current):
-            for node in current.nodes:
-                program = dict(node.attributes).get("combine_region")
-                if isinstance(program, TensorProgram) and id(program) not in nested:
-                    child = program_to_region(program)
-                    visit(child)
-                    name = f"stage_combine_{len(nested)}"
-                    nested[id(program)] = name
-                    helpers.append(
-                        _emit_region(name, child, sizes, nested_names=nested)
-                    )
-
-        visit(region)
-        kwargs = (
-            {"implementation": registry.realize(region)} if registry is not None else {}
+        source = emit_cpp_embed_source(
+            region,
+            sizes,
+            function_name="stage_embed",
+            emit_context=emit_context,
         )
-        source = "\n\n".join(
-            (
-                *helpers,
-                _emit_region(
-                    "stage_embed", region, sizes, nested_names=nested, **kwargs
-                ),
-            )
-        )
-        flags, link = _cpu_build_flags()
+        flags, link = cpu_build_flags()
         key = hashlib.sha256((source + repr((flags, link))).encode()).hexdigest()[:20]
         module = load_inline(
             "cutilereduce_embed_" + key,
@@ -80,30 +64,17 @@ def compile_stage(backend, prepared, stage):
                     )
                 }
             )
-            accumulator = _bind_results(
-                region, list(module.stage_embed(*_region_arguments(region, values)))
+            accumulator = bind_results(
+                region, list(module.stage_embed(*region_arguments(region, values)))
             )
             return {"accumulator": accumulator}
 
         return RunnableStage(stage, run, module)
-    config = implementation.metadata
-    execution = implementation.execution
-    compiled = compile_cpu(
-        None,
-        sizes,
-        plan=implementation.forward.template,
-        schedule=config.forward,
-        backward_schedule=config.backward,
-        backward=stage.slot == "finalize",
-        backward_program=config.scheduled_backward
-        if stage.slot == "finalize"
-        else None,
-        target=prepared.hardware,
-        _program=prepared.program,
-        _forward_scheduled=execution.forward,
-        _backward_scheduled=execution.backward,
-        _region_realizations=registry,
-        _emit_forward=stage.slot == "forward",
+    if stage.slot not in {"forward", "finalize"}:
+        raise NotImplementedError(f"unknown CPU stage {stage.slot!r}")
+    compiled = compile_cpu_implementation(
+        implementation,
+        emit_forward=stage.slot == "forward",
     )
     if stage.slot == "forward":
 

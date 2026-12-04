@@ -25,7 +25,27 @@ def cutile_analytical_target(target=None, **rates):
             build_schedule_space(problem.program), tuple(sorted(problem.sizes.items())))
         return CuTileBackend().realize(prepared, candidate)
 
-    return BackendModel("cutile", model_metadata={"name": "cutile_generic_v1"}, hardware_identity=asdict(hardware), supported_forward_families=("online",),
-        power_of_two_tiles=True, supports_prefix=False, fuse_online_projection=True,
-        embed_full_extent=False, max_partitions=1,
-        region_transform=realize_contraction_precision, realization_factory=realize, batch_key=schedule_class, **rates)
+    supported_forward_families = rates.pop(
+        "supported_forward_families",
+        ("online", "partial_fold", "partial_scan_checkpoints"),
+    )
+    power_of_two_tiles = rates.pop("power_of_two_tiles", True)
+    supports_prefix = rates.pop("supports_prefix", True)
+    fuse_online_projection = rates.pop("fuse_online_projection", True)
+    embed_full_extent = rates.pop("embed_full_extent", False)
+    max_partitions = rates.pop("max_partitions", None)
+    return BackendModel(
+        "cutile",
+        model_metadata={"name": "cutile_generic_v1"},
+        hardware_identity=asdict(hardware),
+        supported_forward_families=supported_forward_families,
+        power_of_two_tiles=power_of_two_tiles,
+        supports_prefix=supports_prefix,
+        fuse_online_projection=fuse_online_projection,
+        embed_full_extent=embed_full_extent,
+        max_partitions=max_partitions,
+        region_transform=realize_contraction_precision,
+        realization_factory=realize,
+        batch_key=schedule_class,
+        **rates,
+    )

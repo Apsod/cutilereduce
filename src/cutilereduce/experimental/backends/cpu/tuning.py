@@ -11,7 +11,12 @@ from .analysis import CpuCostModel
 from .realization import CpuRegionRealizations
 
 
-def cpu_analytical_target(target: CpuTarget, **model_overrides) -> BackendModel:
+def cpu_analytical_target(
+    target: CpuTarget,
+    *,
+    region_provider: CpuRegionRealizations | None = None,
+    **model_overrides,
+) -> BackendModel:
     """Back CPU planning with the emitter's realization and explicit rate priors.
 
     Capacities come from the supplied target, never implicitly detected here.
@@ -21,6 +26,7 @@ def cpu_analytical_target(target: CpuTarget, **model_overrides) -> BackendModel:
     from cutilereduce.experimental.planning.parametric import schedule_class
     from dataclasses import asdict
 
+    provider = region_provider or CpuRegionRealizations()
     lanes = max(1, target.vector_bytes // 4)
     parameters: dict[str, Any] = dict(workers=target.worker_count, vector_lanes=lanes,
                       l2_bytes=target.l2_bytes, l3_bytes=target.l3_bytes,
@@ -32,7 +38,7 @@ def cpu_analytical_target(target: CpuTarget, **model_overrides) -> BackendModel:
         from cutilereduce.experimental.planning.backend import BackendProgram
         prepared = BackendProgram(problem.program, target, problem.target,
             build_schedule_space(problem.program), tuple(sorted(problem.sizes.items())))
-        return CpuBackend().realize(prepared, candidate)
+        return CpuBackend(region_provider=provider).realize(prepared, candidate)
 
     return BackendModel(
         "cpu", workers=model.workers, hardware_identity=asdict(target),
@@ -40,7 +46,7 @@ def cpu_analytical_target(target: CpuTarget, **model_overrides) -> BackendModel:
         scalar_ops_per_second=model.scalar_ops_per_second * model.workers,
         transcendental_ops_per_second=model.transcendental_ops_per_second * model.workers,
         bytes_per_second=model.memory_bytes_per_second,
-        region_analyzer=CpuRegionRealizations().analyze, stage_estimator=model.estimate_stage,
+        region_analyzer=provider.analyze, stage_estimator=model.estimate_stage,
         realization_factory=realize, batch_key=schedule_class,
         model_metadata={"name": "cpu_realization_v1", "assumptions": asdict(model)},
     )
@@ -81,14 +87,15 @@ def compile_cpu_candidate(operator, problem, candidate, *, target=None):
     if not estimate.accepted:
         raise ValueError(str(estimate.rejection_reasons))
     if estimate.implementation is not None:
-        return CpuBackend().compile(estimate.implementation)
+        return CpuBackend(region_provider=estimate.implementation.metadata.region_provider).compile(
+            estimate.implementation
+        )
     target = target or CpuTarget.detect()
     prepared = BackendProgram(problem.program, target, problem.target,
                               build_schedule_space(problem.program),
                               tuple(sorted(problem.sizes.items())))
     backend = CpuBackend()
     return backend.compile(backend.realize(prepared, candidate))
-
 
 
 def tune_cpu(operator, sizes, inputs, *, reference, target=None, analytical_target=None,
@@ -98,11 +105,12 @@ def tune_cpu(operator, sizes, inputs, *, reference, target=None, analytical_targ
     from cutilereduce.experimental.planning.backend import BackendProgram
     from cutilereduce.experimental.planning.driver import AnalysisReport, tune_report
     target = target or CpuTarget.detect()
+    backend = CpuBackend()
     problem = PlanningProblem(operator.lower(backward=backward),
-                              analytical_target or cpu_analytical_target(target), sizes)
+                              analytical_target or cpu_analytical_target(target, region_provider=backend.region_provider),
+                              sizes)
     if problem.target.backend != "cpu":
         raise ValueError("tune_cpu requires a CPU analytical target")
-    backend = CpuBackend()
     prepared = BackendProgram(problem.program, target, problem.target,
         build_schedule_space(problem.program), tuple(sorted(sizes.items())))
     if sweep is None:

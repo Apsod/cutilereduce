@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from typing import cast
-
-from .add import Add, AddMonoid
+from .add import Add, AddMonoid, ScalarRecord
 from .base import (
     AlgebraValue,
     CompositeValue,
@@ -14,17 +12,11 @@ from .base import (
 from .lws import LogWeightedMonoid
 from .product import ProductSemigroup
 from .semidirect import SemidirectProductAlgebra, SemidirectProductMonoid
-from ..ir import TensorBuilder
+from ..ir import TensorValue, exp, reduce_sum, scan_sum
 
 
-def _scale_payload(
-    ctx: TensorBuilder,
-    acting: AlgebraValue,
-    value: AlgebraValue,
-) -> AlgebraValue:
-    acting_value = cast(StructuredValue, acting)["value"]
-    payload_value = cast(StructuredValue, value)["value"]
-    return StructuredValue({"value": ctx.exp(acting_value) * payload_value})
+def _scale_payload(acting: AlgebraValue, value: AlgebraValue) -> ScalarRecord:
+    return ScalarRecord(value=exp(acting["value"]) * value["value"])
 
 
 class AffineMonoid(SemidirectProductMonoid):
@@ -39,60 +31,66 @@ class AffineMonoid(SemidirectProductMonoid):
 
     def lower_fold(
         self,
-        ctx: TensorBuilder,
         values: CompositeValue,
         *,
         fold_axes: tuple[str, ...],
-    ) -> CompositeValue:
+        domain_valid: TensorValue | None = None,
+    ) -> CompositeValue | None:
+        if domain_valid is not None:
+            return None
         self.validate(values, label="affine values")
         if len(fold_axes) != 1:
             raise ValueError("log-scale affine fold requires one ordered axis")
         fold_axis = fold_axes[0]
-        scale = cast(StructuredValue, values["acting"])["value"]
-        payload = cast(StructuredValue, values["payload"])["value"]
-        suffix_scale = ctx.scan(
-            "sum", scale, over=fold_axis, exclusive=True, reverse=True
+        scale = values["acting"]["value"]
+        payload = values["payload"]["value"]
+        suffix_scale = scan_sum(
+            scale, over=fold_axis, exclusive=True, reverse=True
         )
         return CompositeValue(
             {
-                "acting": StructuredValue(
-                    {"value": ctx.reduce("sum", scale, fold_axes)}
-                ),
-                "payload": StructuredValue(
-                    {
-                        "value": ctx.reduce(
-                            "sum", ctx.exp(suffix_scale) * payload, fold_axes
-                        )
-                    }
+                "acting": ScalarRecord(value=reduce_sum(scale, fold_axes)),
+                "payload": ScalarRecord(
+                    value=reduce_sum(exp(suffix_scale) * payload, fold_axes)
                 ),
             }
         )
+
 
 class LogScaleAffine(SemidirectProductAlgebra):
     """Affine maps ``x -> exp(scale) * x + payload`` under composition."""
 
     def __init__(
-        self, payload_axes: tuple[str, ...] = (), dtype: str = "float32"
+        self,
+        payload_axes: tuple[str, ...] | None = None,
+        dtype: str = "float32",
     ):
-        scale = Add(dtype=dtype)
-        payload = Add(payload_axes, dtype=dtype)
+        self.dtype = dtype
+        self.has_unbound_axes = payload_axes is None
+        resolved_axes = () if payload_axes is None else payload_axes
+        scale = Add((), dtype=dtype)
+        payload = Add(resolved_axes, dtype=dtype)
         super().__init__(scale, payload, semantic_action=_scale_payload)
-        affine = AffineMonoid(payload_axes, dtype)
+        affine = AffineMonoid(resolved_axes, dtype)
         self.semantic = affine
         self.execution = affine
         self.accumulator = ProductSemigroup(
             {
                 "acting": AddMonoid(dtype=dtype),
                 "payload": LogWeightedMonoid(
-                    {"value": TensorField(payload_axes, dtype)}, dtype
+                    {"value": TensorField(resolved_axes, dtype)}, dtype
                 ),
             }
         )
-        self.payload_axes = payload_axes
+        self.payload_axes = resolved_axes
+
+    def bind_axes(self, inner_axes: tuple[str, ...]) -> LogScaleAffine:
+        if not self.has_unbound_axes:
+            return self
+        return LogScaleAffine(inner_axes, dtype=self.dtype)
 
     def embed(
         self,
-        ctx: TensorBuilder,
         execution: CompositeValue,
         semantic_cotangent: CompositeValue,
     ) -> CompositeValue:
@@ -100,18 +98,15 @@ class LogScaleAffine(SemidirectProductAlgebra):
         self.semantic.validate(
             semantic_cotangent, label="affine semantic cotangent"
         )
-        execution_scale = cast(StructuredValue, execution["acting"])
-        scale_cotangent = cast(StructuredValue, semantic_cotangent["acting"])
-        payload_cotangent = cast(StructuredValue, semantic_cotangent["payload"])
         return CompositeValue(
             {
-                "acting": StructuredValue(
-                    {"value": scale_cotangent["value"]}
+                "acting": ScalarRecord(
+                    value=semantic_cotangent["acting"]["value"]
                 ),
                 "payload": StructuredValue(
                     {
-                        "log_weight": execution_scale["value"],
-                        "value": payload_cotangent["value"],
+                        "log_weight": execution["acting"]["value"],
+                        "value": semantic_cotangent["payload"]["value"],
                     }
                 ),
             }
@@ -119,7 +114,6 @@ class LogScaleAffine(SemidirectProductAlgebra):
 
     def finalize(
         self,
-        ctx: TensorBuilder,
         factor: CompositeValue,
         accumulator: CompositeValue,
         *,
@@ -130,33 +124,27 @@ class LogScaleAffine(SemidirectProductAlgebra):
         self.semantic.validate(factor, label="affine local factor")
         self.accumulator.validate(accumulator, label="affine accumulator")
         self.execution.validate(prefix, label="affine execution prefix")
-        local_scale = cast(StructuredValue, factor["acting"])["value"]
-        prefix_scale = cast(StructuredValue, prefix["acting"])["value"]
-        prefix_payload = cast(StructuredValue, prefix["payload"])["value"]
-        accumulated_scale = cast(StructuredValue, accumulator["acting"])[
-            "value"
-        ]
-        accumulated_payload = cast(
-            StructuredValue, accumulator["payload"]
-        )
+        local_scale = factor["acting"]["value"]
+        prefix_scale = prefix["acting"]["value"]
+        prefix_payload = prefix["payload"]["value"]
+        accumulated_scale = accumulator["acting"]["value"]
+        accumulated_payload = accumulator["payload"]
         relative_payload = (
-            ctx.exp(accumulated_payload["log_weight"] - prefix_scale)
+            exp(accumulated_payload["log_weight"] - prefix_scale)
             * accumulated_payload["value"]
         )
-        local_payload_cotangent = ctx.exp(-local_scale) * relative_payload
+        local_payload_cotangent = exp(-local_scale) * relative_payload
         scale_from_payload = prefix_payload * relative_payload
         if self.payload_axes:
-            scale_from_payload = ctx.reduce(
-                "sum", scale_from_payload, self.payload_axes
+            scale_from_payload = reduce_sum(
+                scale_from_payload, self.payload_axes
             )
         return CompositeValue(
             {
-                "acting": StructuredValue(
-                    {"value": accumulated_scale + scale_from_payload}
+                "acting": ScalarRecord(
+                    value=accumulated_scale + scale_from_payload
                 ),
-                "payload": StructuredValue(
-                    {"value": local_payload_cotangent}
-                ),
+                "payload": ScalarRecord(value=local_payload_cotangent),
             }
         )
 

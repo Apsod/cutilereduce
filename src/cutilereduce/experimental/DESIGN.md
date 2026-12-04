@@ -16,36 +16,41 @@ The implementation is organized by responsibility:
 
 ```text
 experimental/
-  ir/                 Tensor SSA, operation contracts, map VJPs, rewrite passes
-  algebra/            Monoid/FoldAlgebra definitions and fold/scan fallbacks
-  compiler/           FoldSpec, maps, operator regions, algebra component graphs
-  planning/           Schedule templates, write ownership, scheduled SSA, targets
+  ir/                 Scoped tensor SSA, PrecisionPolicy, map VJPs, rewrite passes
+  algebra/            @record carriers, Monoid/FoldAlgebra definitions and fallbacks
+  compiler/           FoldSpec, @fold / FoldOperator, region and backward lowering
+  planning/           Schedule templates, 5-primitive PrimitivePlan, ownership, targets
   backends/
-    reference.py      Deterministic tensor-region and tiled-schedule interpreter
+    reference.py      Deterministic tensor-region and PrimitivePlan interpreter
     cpu/
+      _loops.py       CPU-private recursive loop nest lowered from PrimitivePlan
       schedule.py     CPU schedule specialization and storage decisions
-      regions.py      Tensor-region → ATen C++ emission
+      regions.py      Tensor-region → ATen / SIMD C++ emission
       codegen.py      Scheduled stages → C++ loops, buffers, and writes
       runtime.py      Extension compilation, argument binding, autograd execution
       cost.py         Analytical schedule costs and selection
       benchmark.py    Timing and memory measurements
     cutile/
-      schedule.py     CuTile schedule specialization
+      schedule.py     CuTile schedule specialization into PrimitivePlan
       regions.py      Tensor-region → CuTile function emission
       codegen.py      Scheduled stages → CuTile kernels
+      runtime.py      Multi-stage launch and autograd runtime
 ```
 
 Dependencies point from backends to planning/compiler/algebra/IR, never from
 those layers to a backend. The tensor IR is independent of the fold algebra;
 algebras depend on the IR, compiler regions depend on both, and planning
 consumes the resulting operator program. Monoid fold/scan fallbacks belong to
-`algebra.lowering`, not to a target backend. The reference interpreter consumes
-scheduled SSA without owning CuTile specialization.
+`algebra.lowering`, not to a target backend. The reference interpreter executes
+`PrimitivePlan` across all five stage kinds without owning backend-specific
+specialization.
 
 Backend region emitters interpret tensor operations; scheduled emitters own
 loops, loads, stores, and gradient commits. CPU runtime execution is separate
-from source generation. CuTile provides specialization, source generation and an online/prefix-free
-launch runtime; device execution remains unverified for this refactor.
+from source generation. CuTile provides specialization, source generation and a
+launch runtime across online/full, partial, and checkpointed schedules (with
+prefix-free and prefix-dependent backward); device execution remains unverified
+on GPU hardware in this environment.
 
 The top-level public surface is restricted to authoring, backend/hardware
 description and shared analyze/compile/tune entry points. Advanced imports live
@@ -63,14 +68,15 @@ The experiment separates three concerns:
   `FoldAlgebra` relates semantic
   and execution monoids `S` and `E` to a gradient-accumulator partial
   semigroup `A`.
-- `TensorBuilder` records the user's map and the algebra lowering as an
-  axis-aware tensor IR.
+- `TensorBuilder` (activated implicitly via `trace_scope`) records the user's
+  map and the algebra lowering as an axis-aware tensor IR.
 
 ## Elementary tensor expressions and gradient cuts
 
-Maps, output maps, and monoid implementations share the same symbolic tensor
-DSL. In addition to arithmetic, contractions, reductions, scans, and explicit
-comparisons, `TensorBuilder` provides:
+Maps, output maps, and monoid implementations share the same scoped symbolic
+tensor DSL (`cutilereduce.experimental.ir` functions and `TensorValue` methods).
+In addition to arithmetic, contractions, reductions, scans, and symbolic
+comparisons (`<`, `<=`, `==`, `!=`, `>=`, `>`), the DSL provides:
 
 - `powi(x, n)` (also `x ** n`) for a static Python integer exponent;
   `sqrt`, `rsqrt`, `abs`, `sin`, `cos`, `tanh`, and `sigmoid`;
@@ -82,7 +88,7 @@ comparisons, `TensorBuilder` provides:
 
 Operands broadcast by named axes and must have matching tensor dtypes; use
 explicit casts when necessary. Symbolic tensors cannot control Python `if`
-statements: use `ctx.compare(...)` and `ctx.where(...)`. Integer/boolean
+statements: use symbolic comparisons and `where(...)`. Integer/boolean
 operations and casts across discrete dtypes do not propagate gradients.
 The VJP of `abs` at zero is zero; binary minimum/maximum divide tie gradients
 equally; clamp passes the input gradient at both boundaries. Constant bounds
@@ -118,39 +124,41 @@ spec = FoldSpec(
     },
     batch_axes=("h", "l", "g"),
     fold_axes=("r",),
+    inner_axes=("dqk", "dv"),
 )
 ```
 
-The algebra acts only on `fold_axes`. Every other dependency survives unless
-the map itself contracts or reduces it; elementwise operations, contractions,
-and reductions therefore batch over untouched axes automatically. Declared
-`batch_axes` record which surviving axes belong to the outer fold problem.
-Other axes are inner axes used by input interactions or fields of the algebra.
-The distinction is useful for validation and later scheduling, but batch axes
-are not passed to a monoid fold lowering. The current IR preserves input axis order but
-deliberately makes no promises about physical storage, tiling, or CUDA layouts.
+`spec.shape_polynomial()` exposes the symbolic domain polynomial over the
+declared axes. The algebra acts only on `fold_axes`. Every other dependency
+survives unless the map itself contracts or reduces it; elementwise operations,
+contractions, and reductions therefore batch over untouched axes automatically.
+Declared `batch_axes` record which surviving axes belong to the outer fold
+problem. Other axes are inner axes used by input interactions or fields of the
+algebra. The distinction is useful for validation and later scheduling, but
+batch axes are not passed to a monoid fold lowering. The current IR preserves
+input axis order but deliberately makes no promises about physical storage,
+tiling, or CUDA layouts.
 
 ## Writing the map
 
-The map describes one logical interaction with the fold algebra. It receives a
-`TensorBuilder` and symbolic input values and returns the semantic structure
-expected by the algebra:
+The map describes one logical interaction with the fold algebra. It runs inside
+an implicit `trace_scope`, receives symbolic input values, and returns the
+semantic carrier expected by the algebra:
 
 ```python
-from cutilereduce.experimental import StructuredValue
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.ir import axis_index, contract
 
-def attention_map(ctx, inputs):
-    scores = ctx.contract(
+def attention_map(inputs):
+    scores = contract(
         inputs["query"],
         inputs["key"],
         over=("dqk",),
         dtype="float32",
     )
-    return StructuredValue(
-        {
-            "log_weight": scores,
-            "value": ctx.cast(inputs["value"], "float32"),
-        }
+    return LWSFactor(
+        log_weight=scores,
+        value=inputs["value"].cast("float32"),
     )
 ```
 
@@ -164,31 +172,32 @@ products, matrix-vector products, matrix products, and their batched variants
 are instances of the same operation and are classified from their named axes.
 Elementwise operations use lazy named-axis broadcasting.
 
-A contraction may additionally carry a `ContractionPrecision` contract.  This
-separates the logical result dtype from the operand representation and
-accumulator dtype used by a realization.  For example, an attention numerator
-can explicitly permit BF16 operands with an FP32 accumulator:
+Contraction operand and accumulator precision is orthogonal to algebra
+semantics and is declared via `PrecisionPolicy` on the operator (lowering to
+`ContractionPrecision` contracts on compatible contractions). For example, an
+attention numerator can explicitly permit BF16 operands with an FP32
+accumulator:
 
 ```python
-from cutilereduce.experimental import ContractionPrecision
+from cutilereduce.experimental import PrecisionPolicy
 
-tensor_core_bf16 = ContractionPrecision(
-    operand_dtype="bfloat16",
-    accumulator_dtype="float32",
-    allow_operand_rounding=True,
+tensor_core_bf16 = PrecisionPolicy(
+    matmul_operand_dtype="bfloat16",
+    matmul_accumulator_dtype="float32",
+    allow_matmul_rounding=True,
 )
-algebra = LogWeightedSum(("dv",), contraction_precision=tensor_core_bf16)
 ```
 
-`allow_operand_rounding` is deliberately opt-in.  It permits the execution
-carrier's FP32 softmax weights to be rounded for a BF16 MMA; without it, the
-IR requires either matching operand dtypes or an explicit semantic cast.  The
-contract belongs to the operation/algebra, not to a CuTile-specific user map.
+`allow_matmul_rounding` is deliberately opt-in. It permits the execution
+carrier's FP32 softmax weights to be rounded for a BF16 MMA; without it, the IR
+requires either matching operand dtypes or an explicit semantic cast. The
+policy belongs to the operator specification rather than polluting algebra
+constructors or requiring CuTile-specific user maps.
 
 Logical coordinates are available without exposing physical tile IDs:
 
 ```python
-is_target = ctx.compare("equal", ctx.axis_index("v"), inputs["target"])
+is_target = axis_index("v") == inputs["target"]
 ```
 
 This permits compact targets, causal masks, and relative-position expressions.
@@ -199,10 +208,8 @@ When a predicate removes a complete interaction from the fold, return a
 
 ```python
 return FoldFactor(
-    value=StructuredValue({"log_weight": scores, "value": inputs["value"]}),
-    where=ctx.compare(
-        "less_equal", ctx.axis_index("r"), ctx.axis_index("l")
-    ),
+    value=LWSFactor(log_weight=scores, value=inputs["value"].cast("float32")),
+    where=axis_index("r") <= axis_index("l"),
 )
 ```
 
@@ -220,23 +227,22 @@ their exact identity, without NaNs, when every factor is masked.
 
 ## Constructing an operator
 
-`FoldOperator` is the complete unscheduled, observable fold definition. It
-bundles the logical tensor specification, fold algebra, factor map, and output
-map:
+`FoldOperator` (authored concisely with the `@fold` decorator) is the complete
+unscheduled, observable fold definition. It bundles the logical tensor
+specification, fold algebra, factor map, output projection (`read`), and
+optional `PrecisionPolicy`:
 
 ```python
-from cutilereduce.experimental import FoldMaps, FoldOperator
+from cutilereduce.experimental import LogWeightedSum, fold
 
-operator = FoldOperator(
+@fold(
     spec=spec,
     algebra=LogWeightedSum(("dv",)),
-    maps=FoldMaps(
-        to_factor=attention_map,
-        to_output=lambda ctx, semantic: StructuredValue(
-            {"value": semantic["value"]}
-        ),
-    ),
+    read=lambda semantic: semantic.value,
+    precision=tensor_core_bf16,
 )
+def operator(inputs):
+    return attention_map(inputs)
 ```
 
 Only `to_factor: inputs -> S` and `to_output: S -> O` are user-authored.
@@ -290,10 +296,12 @@ templates and specialize physical costing rules. Shared analytical selection
 and optional empirical top-k tuning replace backend-specific selectors. This
 is enumeration with explicit constraints, not a general constraint solver.
 
-CuTile currently implements the online forward template. Specialization binds
-shape and tile overrides, creates a self-contained `SpecializedSchedule`, and
-emission consumes that object rather than separately supplied program, stage,
-and sizes:
+CuTile implements the `online` (including single-tile `FoldMode.FULL`),
+`partial_fold`, and `partial_scan_checkpoints` forward templates alongside
+prefix-free and prefix-dependent backward. Specialization binds shape and tile
+overrides, creates a self-contained `SpecializedSchedule` backed by a
+`PrimitivePlan`, and emission consumes that object rather than separately
+supplied program, stage, and sizes:
 
 ```python
 from cutilereduce.experimental.planning.target import ExecutionTarget
@@ -306,7 +314,9 @@ space = build_schedule_space(program)
 cutile = ExecutionTarget(
     "cutile",
     frozenset({"tensor_regions", "tiled_loops", "multi_stage"}),
-    supported_schedules=frozenset({"online", "independent", "prefix"}),
+    supported_schedules=frozenset(
+        {"online", "partial_fold", "partial_scan_checkpoints", "independent", "prefix"}
+    ),
 )
 forward = next(plan for plan in space.forward if plan.name == "online")
 specialized = specialize_cutile_schedule(
@@ -316,12 +326,13 @@ source = emit_cutile_source(specialized)
 ```
 
 The specialization owns its source `FoldProgram`, selected schedule template,
-shape, bound parameters, target description, and concrete stage DAG. The same
-wrapper is used for the CuTile backward emitter. CPU compilation likewise
-retains a `SpecializedSchedule`; its target-specific implementation is the
-CPU-scheduled plan. `execute_tiled_fold_cpu` remains a correctness interpreter
-for tile coverage, remainder handling, carrier threading, and region
-composition, not the optimized CPU backend.
+shape, bound parameters, target description, `PrimitivePlan`, and concrete stage
+DAG. The same wrapper is used for the CuTile backward emitter. CPU compilation
+likewise lowers its `PrimitivePlan` into a private loop nest.
+`execute_primitive_plan` and `execute_primitive_plan_with_backward` provide the
+canonical reference interpreter for tile coverage, remainder handling, carrier
+threading, and multi-stage composition across all five `PrimitivePlan` stage
+kinds.
 
 ```text
 parallel output owners:
@@ -464,11 +475,12 @@ fold axis is traversed locally, uniquely owned gradients use direct stores,
 and multiply-owned gradients commit completed local tiles with relaxed atomic
 adds. Prefix-dependent schedules continue to use the existing executor.
 
-`estimate_cpu_plan` is now a benchmark summary derived from the shared bound-IR
-visitor. Automatic CPU compilation uses the shared analytical sweep; empirical
-tuning compiles and measures its shortlisted realizations. CPU region fusion,
-GEMM efficiency, cache penalties and dispatch priors specialize the common
-accounting. See PLANNING.md for the current contracts and assumptions.
+`estimate_cpu_plan` is now a benchmark summary derived from the shared
+`PrimitivePlan` cost visitor (`analyze_primitive_plan`). Automatic CPU
+compilation uses the shared analytical sweep; empirical tuning compiles and
+measures its shortlisted realizations. CPU region fusion, GEMM efficiency, cache
+penalties and dispatch priors specialize the common accounting. See PLANNING.md
+for the current contracts and assumptions.
 
 ### Scheduled programs and shared gradient writes
 
@@ -529,23 +541,27 @@ eliminate:
 from cutilereduce.experimental import (
     FoldAlgebra,
     Monoid,
-    StructuredValue,
     TensorField,
     TensorStructure,
+    TensorValue,
+    record,
 )
 
-class ExampleExecutionMonoid(Monoid):
+@record
+class ExampleCarrier:
+    total: TensorValue = TensorField(("d",), "float32")
+
+class ExampleExecutionMonoid(Monoid[ExampleCarrier]):
     def __init__(self):
-        vector = TensorField(("d",), "float32")
-        self.structure = TensorStructure({"total": vector})
+        self.structure = TensorStructure.from_record(ExampleCarrier)
 
-    def identity(self, ctx):
+    def identity(self) -> ExampleCarrier:
         ...
 
-    def combine(self, ctx, left, right):
+    def combine(self, left: ExampleCarrier, right: ExampleCarrier) -> ExampleCarrier:
         ...
 
-    def lower_fold(self, ctx, values, *, fold_axes):
+    def lower_fold(self, values: ExampleCarrier, *, fold_axes, domain_valid=None):
         # May use reductions, contractions, scans, and elementwise operations.
         ...
 ```
@@ -584,19 +600,20 @@ the children interact.
 For example, cross entropy can use a componentwise product:
 
 ```python
-from cutilereduce.experimental import Add, LogSumExp, Product
+from cutilereduce.experimental import Add, LogSumExp, Product, StructuredValue
+from cutilereduce.experimental.ir import contract, full, where
 
 algebra = Product(
     normalizer=LogSumExp(),
     target=Add(),
 )
 
-def xentropy_map(ctx, inputs):
-    logits = ctx.contract(inputs["context"], inputs["targets"], over=("d",))
-    target_logits = ctx.where(
+def xentropy_map(inputs):
+    logits = contract(inputs["context"], inputs["targets"], over=("d",))
+    target_logits = where(
         inputs["is_target"],
         logits,
-        ctx.full(logits.axes, 0.0),
+        full(logits.axes, 0.0),
     )
     return algebra.value(
         normalizer=StructuredValue({"value": logits}),
@@ -1074,18 +1091,19 @@ without changing the user map or its correctness contract.
 
 ```python
 from cutilereduce.experimental import LogWeightedSum
-from cutilereduce.experimental.compiler.fold import compile_fold
+from cutilereduce.experimental.compiler.fold import compile_fold_forward
 
-program = compile_fold(
+program = compile_fold_forward(
     spec,
     LogWeightedSum(("dv",)),
     attention_map,
+    save_for_backward=False,
 )
 
 print(program.format())
 ```
 
-`compile_fold` performs the following steps:
+`compile_fold_forward` performs the following steps:
 
 1. Create symbolic input nodes with their actual axis dependencies.
 2. Trace `map` to obtain semantic factors retaining their actual dependencies.
@@ -1094,12 +1112,10 @@ print(program.format())
    execution carrier in which those axes have been eliminated.
 5. Invoke `to_semantic` to recover semantic outputs and materialize their fields.
 
-The current prototype instantiates this symbolic region over a range spanning
-the complete declared fold axes. That is a limitation of the current compiler,
-not part of the `execution.fold` contract. A subsequent planner-oriented
-representation should be able to instantiate the same lowering over arbitrary
-regions, combine their partial `E` values, and apply `Psi` only to the combined
-carrier.
+The standalone helper instantiates this symbolic region over a range spanning
+the complete declared fold axes. `FoldOperator.lower()` and `PrimitivePlan`
+instantiate the same lowering over arbitrary tiled regions, combine their
+partial `E` values, and apply `Psi` only to the combined carrier.
 
 Inputs and final outputs are currently the only materialization boundaries.
 All other nodes describe expressions available for subsequent fusion and
@@ -1112,15 +1128,15 @@ The semantic monoid result need not be the public result of a fold. Compilation
 accepts an optional `output_function: S -> O`, with identity as the default:
 
 ```python
-def attention_output(ctx, semantic):
-    del ctx
-    return StructuredValue({"output": semantic["value"]})
+def attention_output(semantic):
+    return StructuredValue({"output": semantic.value})
 
-program = compile_fold(
+program = compile_fold_forward(
     spec,
     LogWeightedSum(("dv",)),
     attention_map,
     output_function=attention_output,
+    save_for_backward=False,
 )
 ```
 
@@ -1197,6 +1213,8 @@ Implemented:
 - lazy elementwise broadcasting;
 - casts, reductions, and binary contractions;
 - contraction-axis partitioning and implementation hints;
+- `@record` carrier definitions, `@fold` operator construction, `PrecisionPolicy`,
+  `jit_fold` shape-polymorphic compilation, and `verify_algebra` law testing;
 - flat structured values for individual algebras and recursive composite
   values for algebra constructions;
 - independently structured semantic and execution monoids and an accumulator
@@ -1205,29 +1223,32 @@ Implemented:
   generic structured associative fold/scan fallbacks;
 - componentwise `ProductAlgebra`, plus `Add` and `LogSumExp` instances;
 - a right-oriented `SemidirectProductMonoid` construction and concrete
-  prefix-differentiable `LogScaleAffine` instance;
+  prefix-differentiable `LogScaleAffine` and `AffineLWS` instances;
 - forward fold lowering and explicit final materialization;
-- separate commutative forward and backward compilers with an explicit saved
-  execution-state contract;
-- algebraic `embed` and `finalize` for `Add`, `LogSumExp`, LWS, and affine;
+- separate commutative and prefix-dependent forward/backward compilers with an
+  explicit saved execution-state / checkpoint contract;
+- algebraic `embed` and `finalize` for `Add`, `LogSumExp`, LWS, `Affine`, and
+  `AffineLWS`;
 - reverse-mode logical-map differentiation, including contraction VJPs;
 - constant simplification, dead-code elimination, contraction discovery and
   canonicalization, and conservative output materialization passes;
 - a stable `LogWeightedSum` lowering polymorphic over fold-axis names, ranks,
   and all untouched dependencies;
-- recursive hardware-independent online/tree/partial/scan fold plans;
-- concrete CPU scheduling and analytical plan selection;
-- generated size-specialized PyTorch C++ extensions for forward and
-  prefix-free backward;
+- canonical 5-primitive `PrimitivePlan` (`MapStage`, `FoldStage`, `MapFoldStage`,
+  `ScanStage`, `MapScanStage`) shared across symbolic estimation, concrete
+  sweep costing, reference interpretation, CPU compilation, and CuTile emission;
+- concrete CPU and CuTile scheduling, analytical plan selection, and stage-wise
+  tuning;
+- generated size-specialized PyTorch C++ extensions and multi-stage CuTile
+  kernels for online/full, partial, and checkpointed forward plus prefix-free
+  and prefix-dependent backward;
 - an explicit scheduled-backward SSA form with loop-carried local gradients,
   streamed commits, relaxed atomic adds, and liveness intervals;
 - analytical scheduled-memory accounting and separate forward/backward/full
   CPU timing helpers;
-- an algebra-component graph which retains SSA producer sharing, Product
-  independence, and semidirect actor-to-payload dependencies; splitting a
-  shared producer requires an explicit recompute-or-materialize decision;
 - uniform named-axis CPU contraction lowering through ATen `mm` and `bmm`,
-  with `addmm` and `baddbmm` for accumulated contractions.
+  with `addmm` and `baddbmm` for accumulated contractions (and fused loops for
+  dot contractions).
 
 Not implemented yet:
 

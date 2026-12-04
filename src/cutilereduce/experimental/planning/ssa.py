@@ -162,10 +162,6 @@ class TiledStage:
         )
 
 
-# Compatibility name for callers which consumed the initial backward-only SSA.
-ScheduledSSAProgram = TiledStage
-
-
 @dataclass(frozen=True)
 class TiledPlan:
     stages: tuple[TiledStage, ...]
@@ -338,11 +334,6 @@ def lower_backward_stage(program: ScheduledBackwardProgram) -> TiledStage:
     )
 
 
-def scheduled_to_ssa(program: ScheduledBackwardProgram) -> TiledStage:
-    """Compatibility spelling for :func:`lower_backward_stage`."""
-    return lower_backward_stage(program)
-
-
 def format_tiled_stage(stage: TiledStage) -> str:
     """Format the common stage structure without target-specific vocabulary."""
     parallel = ", ".join(
@@ -430,7 +421,6 @@ __all__ = [
     "AxisPartition",
     "ScheduledLoop",
     "ScheduledOperation",
-    "ScheduledSSAProgram",
     "ScheduledValue",
     "SpecializedSchedule",
     "StageDependency",
@@ -440,5 +430,4 @@ __all__ = [
     "format_tiled_stage",
     "liveness",
     "lower_backward_stage",
-    "scheduled_to_ssa",
 ]

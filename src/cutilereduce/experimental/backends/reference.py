@@ -1,4 +1,4 @@
-"""Deterministic PyTorch interpretation of tensor regions and tiled schedules."""
+"""Deterministic PyTorch interpretation of tensor regions and 5-primitive plans."""
 
 from __future__ import annotations
 
@@ -7,12 +7,21 @@ from typing import Any
 
 from cutilereduce.experimental.ir.core import TensorRegion
 from cutilereduce.experimental.compiler.operator import FoldProgram
-from cutilereduce.experimental.planning.scheduled import ScheduledAxis, TileBinding
-from cutilereduce.experimental.planning.ssa import (
-    ScheduledOperation,
-    TiledPlan,
-    TiledStage,
+from cutilereduce.experimental.planning.primitives import (
+    FoldMode,
+    FoldStage,
+    MapFoldStage,
+    MapScanStage,
+    MapStage,
+    PrimitivePlan,
+    ScanStage,
 )
+from cutilereduce.experimental.planning.scheduled import (
+    CommitMode,
+    LocalLifetime,
+    ScheduledAxis,
+)
+from cutilereduce.experimental.planning.ssa import AxisPartition
 
 
 def _align(value: Any, source: tuple[str, ...], target: tuple[str, ...]):
@@ -247,6 +256,80 @@ def _execute_region(
             value = torch.einsum(equation, lhs, rhs)
             if node.op == "contract_accumulate":
                 value = value + inputs[2]
+        elif node.op in {
+            "associative_fold",
+            "associative_scan_prefix",
+            "associative_scan_final",
+        }:
+            from cutilereduce.experimental.ir.passes import program_to_region
+
+            combine_region = program_to_region(attrs["combine_region"])
+            over_axes: tuple[str, ...] = tuple(attrs["over"])
+            leaf_count = len(inputs) // 2
+            val_tensors = inputs[:leaf_count]
+            val_nodes = input_nodes[:leaf_count]
+            init_tensors = inputs[leaf_count:]
+            init_nodes = input_nodes[leaf_count:]
+            leaf_names = [
+                name.removeprefix("left.")
+                for name, _ in combine_region.arguments
+                if name.startswith("left.")
+            ]
+            target_leaf = ".".join(attrs["result_path"])
+
+            def _expand_init(idx: int, target_axes: tuple[str, ...]) -> Any:
+                aligned = _align(init_tensors[idx], init_nodes[idx].axes, target_axes)
+                shape = tuple(axis_extent(a) for a in target_axes)
+                return aligned.expand(shape).clone()
+
+            state_axes = [
+                tuple(a for a in vn.axes if a not in over_axes) for vn in val_nodes
+            ]
+            state = {
+                leaf_names[i]: _expand_init(i, state_axes[i])
+                for i in range(leaf_count)
+            }
+            if node.op == "associative_fold":
+                coords = itertools.product(*(range(axis_extent(a)) for a in over_axes))
+                for coord in coords:
+                    coord_map = dict(zip(over_axes, coord, strict=True))
+                    step_args: dict[str, Any] = {}
+                    for i, lname in enumerate(leaf_names):
+                        step_args[f"left.{lname}"] = state[lname]
+                        slicer = tuple(
+                            coord_map[a] if a in coord_map else slice(None)
+                            for a in val_nodes[i].axes
+                        )
+                        step_args[f"right.{lname}"] = val_tensors[i][slicer]
+                    combined = _execute_region(
+                        combine_region, step_args, axis_sizes=axis_sizes
+                    )
+                    state = combined
+                value = state[target_leaf]
+            else:
+                if len(over_axes) != 1:
+                    raise ValueError("associative scan requires one axis")
+                scan_axis = over_axes[0]
+                prefixes_per_step = []
+                for step in range(axis_extent(scan_axis)):
+                    prefixes_per_step.append(state[target_leaf])
+                    step_args = {}
+                    for i, lname in enumerate(leaf_names):
+                        step_args[f"left.{lname}"] = state[lname]
+                        slicer = tuple(
+                            step if a == scan_axis else slice(None)
+                            for a in val_nodes[i].axes
+                        )
+                        step_args[f"right.{lname}"] = val_tensors[i][slicer]
+                    state = _execute_region(
+                        combine_region, step_args, axis_sizes=axis_sizes
+                    )
+                if node.op == "associative_scan_final":
+                    value = state[target_leaf]
+                else:
+                    target_idx = leaf_names.index(target_leaf)
+                    scan_dim = val_nodes[target_idx].axes.index(scan_axis)
+                    value = torch.stack(prefixes_per_step, dim=scan_dim)
         else:
             raise NotImplementedError(f"CPU mock does not support {node.op!r}")
         values[node.id] = value
@@ -260,261 +343,692 @@ def _ranges(axis: ScheduledAxis):
     )
 
 
-def execute_tiled_fold_cpu(
+def execute_primitive_plan_with_backward(
     problem: FoldProgram,
-    program: TiledStage,
+    plan: PrimitivePlan,
     inputs: dict[str, Any],
+    grad_output: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Interpret forward and backward stages of a PrimitivePlan via PyTorch."""
+    outputs, gradients = _execute_primitive_stages(
+        problem, plan, inputs, grad_output=grad_output
+    )
+    if gradients is None:
+        raise ValueError("PrimitivePlan has no backward stages")
+    return outputs, gradients
+
+
+def execute_primitive_plan(
+    problem: FoldProgram,
+    plan: PrimitivePlan,
+    inputs: dict[str, Any],
+    *,
+    grad_output: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Interpret a tiled schedule on CPU using PyTorch tensor primitives."""
-    import torch
+    """Directly interpret a canonical 5-primitive PrimitivePlan on PyTorch tensors.
 
-    regions = {
-        "execution_identity": problem.execution_identity,
-        "map_fold": problem.map_fold,
-        "map_fold_combine": problem.map_fold_combine,
-        "execution_combine": problem.execution_combine,
-        "project_output": problem.project_output,
-    }
-    loop = program.loop
-    if loop is None:
-        raise ValueError("CPU fold mock requires a loop stage")
-    if (
-        len(program.initialization) != 1
-        or len(loop.body) != 1
-        or len(program.epilogue) != 1
-    ):
-        raise ValueError("CPU fold mock requires the single-owner fold stage shape")
-
-    def called_region(operation: ScheduledOperation) -> str:
-        if operation.op != "call_region":
-            raise ValueError("CPU fold mock expected a region call")
-        region = dict(operation.attributes).get("region")
-        if not isinstance(region, str) or region not in regions:
-            raise ValueError(f"unknown scheduled region {region!r}")
-        return region
-
-    identity_region = called_region(program.initialization[0])
-    tile_region = called_region(loop.body[0])
-    epilogue_region = called_region(program.epilogue[0])
-    loop_partition = next(
-        partition
-        for partition in program.effective_partitions
-        if partition.axis == loop.axis.axis
+    Returns forward outputs when ``grad_output`` is ``None``, or input cotangents
+    when ``grad_output`` is supplied for a plan containing backward stages.
+    """
+    outputs, gradients = _execute_primitive_stages(
+        problem, plan, inputs, grad_output=grad_output
     )
-    if loop_partition.programs != 1:
-        raise ValueError("complete-output CPU mock requires one fold partition")
-    owner_partitions = tuple(
-        partition
-        for partition in program.effective_partitions
-        if partition.axis != loop.axis.axis
-    )
-    owner_programs = tuple(range(partition.programs) for partition in owner_partitions)
-    fold_start, fold_end = loop_partition.tile_span(0)
-    fold_ranges = tuple(
-        (
-            tile * loop_partition.tile,
-            min(
-                loop_partition.tile, loop_partition.extent - tile * loop_partition.tile
-            ),
-        )
-        for tile in range(fold_start, fold_end)
-    )
-    outputs: dict[str, Any] = {}
-    logical_sizes = {
-        axis: inputs[name].shape[spec.axes.index(axis)]
-        for name, spec in problem.spec.inputs.items()
-        for axis in spec.axes
-    }
-
-    def slices(binding: TileBinding, locations: dict[str, tuple[int, int]]):
-        return tuple(
-            slice(*((locations[axis][0], sum(locations[axis]))))
-            if axis in locations
-            else slice(None)
-            for axis in binding.axes
-        )
-
-    for owner in itertools.product(*owner_programs):
-        owner_location = {
-            partition.axis: (
-                partition.element_span(coordinate)[0],
-                partition.element_span(coordinate)[1]
-                - partition.element_span(coordinate)[0],
-            )
-            for partition, coordinate in zip(owner_partitions, owner, strict=True)
-        }
-        state = _execute_region(regions[identity_region], {}, axis_sizes=logical_sizes)
-        for folded in fold_ranges:
-            locations = owner_location | {loop.axis.axis: folded}
-            tile_inputs = {
-                binding.name: inputs[binding.name][slices(binding, locations)]
-                for binding in program.bindings
-            }
-            combine_inputs = dict(tile_inputs)
-            combine_inputs.update(
-                {
-                    f"accumulator.{name.removeprefix('execution.')}": value
-                    for name, value in state.items()
-                }
-            )
-            state = _execute_region(
-                regions[tile_region],
-                combine_inputs,
-                axis_origins={axis: start for axis, (start, _) in locations.items()},
-                axis_sizes={axis: size for axis, (_, size) in locations.items()},
-            )
-        tile = _execute_region(regions[epilogue_region], state)
-        for name, value in tile.items():
-            result_node = regions[epilogue_region].nodes[
-                dict(regions[epilogue_region].results)[name]
-            ]
-            if name not in outputs:
-                shape = tuple(
-                    next(
-                        (
-                            axis.extent
-                            for axis in program.effective_partitions
-                            if axis.axis == logical
-                        ),
-                        value.shape[result_node.axes.index(logical)],
-                    )
-                    for logical in result_node.axes
-                )
-                outputs[name] = torch.empty(shape, dtype=value.dtype)
-            output_slices = tuple(
-                slice(
-                    *(
-                        (owner_location[axis][0], sum(owner_location[axis]))
-                        if axis in owner_location
-                        else (None, None)
-                    )
-                )
-                for axis in result_node.axes
-            )
-            outputs[name][output_slices] = value
+    if grad_output is not None:
+        if gradients is None:
+            raise ValueError("PrimitivePlan has no backward stages")
+        return gradients
     return outputs
 
 
-def execute_tiled_backward_cpu(
+def _execute_primitive_stages(
     problem: FoldProgram,
-    plan: TiledPlan,
+    plan: PrimitivePlan,
     inputs: dict[str, Any],
-    saved_execution: dict[str, Any],
-    grad_output: dict[str, Any],
-) -> dict[str, Any]:
-    """Deterministically interpret a prefix-free two-stage backward plan."""
+    *,
+    grad_output: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     import torch
 
-    if problem.requires_prefix:
-        raise NotImplementedError(
-            "the initial tiled backward interpreter is prefix-free"
-        )
-    if len(plan.stages) != 2 or plan.stages[1].loop is None:
-        raise ValueError("backward CPU mock expects embed and finalize stages")
-    embed_region = problem.embed_output_vjp
-    finalize_region = (
-        problem.map_finalize_map_vjp_accumulate
-        if problem.requires_prefix
-        else problem.map_finalize_map_vjp
-    )
-    if embed_region is None or finalize_region is None:
-        raise ValueError("backward CPU mock requires backward regions")
-
-    embed_arguments = {
-        name: (
-            saved_execution[name.removeprefix("saved_execution.")]
-            if name.startswith("saved_execution.")
-            else grad_output[name.removeprefix("grad_output.")]
-        )
-        for name, _ in embed_region.arguments
+    dtypes = {
+        "float32": torch.float32,
+        "float64": torch.float64,
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "bool": torch.bool,
+        "int32": torch.int32,
+        "int64": torch.int64,
     }
-    accumulator = _execute_region(embed_region, embed_arguments)
-    stage = plan.stages[1]
-    loop = stage.loop
-    assert loop is not None
-    loop_partition = next(
-        item for item in stage.effective_partitions if item.axis == loop.axis.axis
+    sizes = dict(plan.sizes)
+    device = next(
+        (v.device for v in inputs.values() if isinstance(v, torch.Tensor)),
+        None,
     )
-    outer_partitions = tuple(
-        item for item in stage.effective_partitions if item.axis != loop.axis.axis
-    )
-    results = dict(finalize_region.results)
-    gradients: dict[str, Any] = {}
-    for input_name, spec in problem.spec.inputs.items():
-        result_name = f"partial_grad_input.{input_name}"
-        if result_name in results:
-            gradients[input_name] = torch.zeros_like(inputs[input_name])
+    carrier_nodes = {
+        name: problem.map_fold.nodes[node_id]
+        for name, node_id in problem.map_fold.results
+    }
+    identity_nodes = {
+        name: problem.execution_identity.nodes[node_id]
+        for name, node_id in problem.execution_identity.results
+    }
 
-    def tile(value: Any, axes: tuple[str, ...], locations: dict[str, tuple[int, int]]):
+    def slice_tensor(
+        tensor: Any,
+        axes: tuple[str, ...],
+        locations: dict[str, tuple[int, int]],
+    ) -> Any:
         index = tuple(
-            slice(locations[axis][0], sum(locations[axis]))
-            if axis in locations
+            slice(locations[a][0], locations[a][0] + locations[a][1])
+            if a in locations
             else slice(None)
-            for axis in axes
+            for a in axes
         )
-        return value[index]
+        return tensor[index]
 
-    coordinates = tuple(
-        itertools.product(
-            *(range(partition.programs) for partition in outer_partitions),
-            range(loop_partition.programs),
+    def expanded_identity(local_sizes: dict[str, int]) -> dict[str, Any]:
+        raw = _execute_region(
+            problem.execution_identity, {}, axis_sizes=local_sizes
         )
-    )
-    for coordinate in coordinates:
-        outer_coordinate = coordinate[:-1]
-        loop_program = coordinate[-1]
-        outer_locations = {
-            partition.axis: (
-                partition.element_span(owner)[0],
-                partition.element_span(owner)[1] - partition.element_span(owner)[0],
+        result: dict[str, Any] = {}
+        for name, c_node in carrier_nodes.items():
+            val = raw[name]
+            if device is not None and isinstance(val, torch.Tensor):
+                val = val.to(device)
+            aligned = _align(val, identity_nodes[name].axes, c_node.axes)
+            shape = tuple(local_sizes[a] for a in c_node.axes)
+            result[name] = aligned.expand(shape).clone()
+        return result
+
+    def combine_carriers(
+        left: dict[str, Any],
+        right: dict[str, Any],
+        local_sizes: dict[str, int],
+    ) -> dict[str, Any]:
+        combine_args: dict[str, Any] = {}
+        for arg_name, nid in problem.execution_combine.arguments:
+            side, suffix = arg_name.split(".", 1)
+            res_name = f"execution.{suffix}"
+            src = left[res_name] if side == "left" else right[res_name]
+            target_axes = problem.execution_combine.nodes[nid].axes
+            combine_args[arg_name] = _align(
+                src, carrier_nodes[res_name].axes, target_axes
             )
-            for partition, owner in zip(outer_partitions, outer_coordinate, strict=True)
+        combined = _execute_region(
+            problem.execution_combine, combine_args, axis_sizes=local_sizes
+        )
+        out: dict[str, Any] = {}
+        for res_name, nid in problem.execution_combine.results:
+            src_axes = problem.execution_combine.nodes[nid].axes
+            out[res_name] = _align(
+                combined[res_name], src_axes, carrier_nodes[res_name].axes
+            )
+        return out
+
+    def combine_many(
+        items: list[dict[str, Any]],
+        local_sizes: dict[str, int],
+        *,
+        tree: bool,
+    ) -> dict[str, Any]:
+        if not items:
+            return expanded_identity(local_sizes)
+        if not tree:
+            acc = items[0]
+            for nxt in items[1:]:
+                acc = combine_carriers(acc, nxt, local_sizes)
+            return acc
+        current = list(items)
+        while len(current) > 1:
+            nxt_level: list[dict[str, Any]] = []
+            for idx in range(0, len(current), 2):
+                if idx + 1 == len(current):
+                    nxt_level.append(current[idx])
+                else:
+                    nxt_level.append(
+                        combine_carriers(
+                            current[idx], current[idx + 1], local_sizes
+                        )
+                    )
+            current = nxt_level
+        return current[0]
+
+    def alloc_carrier_dict() -> dict[str, Any]:
+        return {
+            name: torch.empty(
+                tuple(sizes[a] for a in node.axes),
+                dtype=dtypes[node.dtype],
+                device=device,
+            )
+            for name, node in carrier_nodes.items()
         }
-        persistent: dict[str, Any] = {}
-        start, end = loop_partition.tile_span(loop_program)
-        for tile_index in range(start, end):
-            fold_start = tile_index * loop_partition.tile
-            fold_size = min(loop_partition.tile, loop_partition.extent - fold_start)
-            locations = outer_locations | {loop_partition.axis: (fold_start, fold_size)}
-            arguments = {}
-            for name, node_id in finalize_region.arguments:
-                axes = finalize_region.nodes[node_id].axes
-                if name.startswith("accumulator."):
-                    arguments[name] = tile(accumulator[name], axes, locations)
-                else:
-                    arguments[name] = tile(inputs[name], axes, locations)
-            partials = _execute_region(
-                finalize_region,
-                arguments,
-                axis_origins={axis: start for axis, (start, _) in locations.items()},
-                axis_sizes={axis: size for axis, (_, size) in locations.items()},
+
+    def project_owner_tile(
+        state_tile: dict[str, Any],
+        owner_locations: dict[str, tuple[int, int]],
+        local_sizes: dict[str, int],
+        outputs_buf: dict[str, Any],
+    ) -> None:
+        proj_args: dict[str, Any] = {}
+        for arg_name, nid in problem.project_output.arguments:
+            key = arg_name.replace("saved_execution.", "execution.")
+            proj_args[arg_name] = _align(
+                state_tile[key],
+                carrier_nodes[key].axes,
+                problem.project_output.nodes[nid].axes,
             )
-            for input_name, destination in gradients.items():
-                result_name = f"partial_grad_input.{input_name}"
-                if result_name not in partials:
-                    continue
-                axes = finalize_region.nodes[results[result_name]].axes
-                contribution = partials[result_name]
-                if loop_partition.axis in axes:
-                    index = tuple(
-                        slice(locations[axis][0], sum(locations[axis]))
-                        if axis in locations
-                        else slice(None)
-                        for axis in problem.spec.inputs[input_name].axes
-                    )
-                    destination[index] += contribution
-                else:
-                    persistent[input_name] = (
-                        persistent.get(input_name, torch.zeros_like(contribution))
-                        + contribution
-                    )
-        for input_name, contribution in persistent.items():
-            spec = problem.spec.inputs[input_name]
-            index = tuple(
-                slice(outer_locations[axis][0], sum(outer_locations[axis]))
-                if axis in outer_locations
+        tile_out = _execute_region(
+            problem.project_output, proj_args, axis_sizes=local_sizes
+        )
+        for out_name, out_val in tile_out.items():
+            res_node = problem.project_output.nodes[
+                dict(problem.project_output.results)[out_name]
+            ]
+            if out_name not in outputs_buf:
+                outputs_buf[out_name] = torch.empty(
+                    tuple(sizes[a] for a in res_node.axes),
+                    dtype=out_val.dtype,
+                    device=out_val.device,
+                )
+            idx = tuple(
+                slice(owner_locations[a][0], sum(owner_locations[a]))
+                if a in owner_locations
                 else slice(None)
-                for axis in spec.axes
+                for a in res_node.axes
             )
-            gradients[input_name][index] += contribution
-    return gradients
+            outputs_buf[out_name][idx] = out_val
+
+    outputs: dict[str, Any] = {}
+    carrier: dict[str, Any] = {}
+    partials: list[dict[str, Any]] = []
+    checkpoints: list[dict[str, Any]] = []
+    accumulator: dict[str, Any] = {}
+    gradients: dict[str, Any] | None = None
+
+    for stage in plan.stages:
+        if stage.direction == "backward" and grad_output is None:
+            continue
+
+        if isinstance(stage, MapFoldStage) and stage.direction == "forward":
+            part_count = int(stage.partitions) if stage.partitioned else 1
+            fold_part = AxisPartition(
+                stage.fold_axis.axis,
+                stage.fold_axis.extent,
+                stage.fold_axis.tile,
+                part_count,
+            )
+            batch_ranges = tuple(_ranges(ax) for ax in stage.batch_axes)
+            if stage.partitioned:
+                partials = [alloc_carrier_dict() for _ in range(part_count)]
+            else:
+                carrier = alloc_carrier_dict()
+
+            for owner_spans in itertools.product(*batch_ranges):
+                owner_loc = {
+                    ax.axis: span
+                    for ax, span in zip(
+                        stage.batch_axes, owner_spans, strict=True
+                    )
+                }
+                owner_sizes = sizes | {
+                    axis: span[1] for axis, span in owner_loc.items()
+                }
+                for p_idx in range(part_count):
+                    t_start, t_end = fold_part.tile_span(p_idx)
+                    if stage.mode is FoldMode.FULL:
+                        if t_end - t_start != 1:
+                            raise ValueError(
+                                "FoldMode.FULL requires a single fold tile"
+                            )
+                        elem_start = t_start * fold_part.tile
+                        elem_size = min(
+                            fold_part.tile, fold_part.extent - elem_start
+                        )
+                        locs = owner_loc | {
+                            fold_part.axis: (elem_start, elem_size)
+                        }
+                        tile_in = {
+                            arg_name: slice_tensor(
+                                inputs[arg_name],
+                                problem.spec.inputs[arg_name].axes,
+                                locs,
+                            )
+                            for arg_name, _ in problem.map_fold.arguments
+                        }
+                        raw_state = _execute_region(
+                            problem.map_fold,
+                            tile_in,
+                            axis_origins={a: s for a, (s, _) in locs.items()},
+                            axis_sizes=sizes
+                            | {a: sz for a, (_, sz) in locs.items()},
+                        )
+                        state = {
+                            k: _align(
+                                v,
+                                problem.map_fold.nodes[
+                                    dict(problem.map_fold.results)[k]
+                                ].axes,
+                                carrier_nodes[k].axes,
+                            )
+                            for k, v in raw_state.items()
+                        }
+                    elif stage.mode is FoldMode.ONLINE:
+                        state = expanded_identity(owner_sizes)
+                        for t_idx in range(t_start, t_end):
+                            elem_start = t_idx * fold_part.tile
+                            elem_size = min(
+                                fold_part.tile, fold_part.extent - elem_start
+                            )
+                            locs = owner_loc | {
+                                fold_part.axis: (elem_start, elem_size)
+                            }
+                            step_sizes = sizes | {
+                                a: sz for a, (_, sz) in locs.items()
+                            }
+                            step_args: dict[str, Any] = {}
+                            for arg_name, nid in problem.map_fold_combine.arguments:
+                                target_axes = problem.map_fold_combine.nodes[
+                                    nid
+                                ].axes
+                                if arg_name.startswith("accumulator."):
+                                    c_key = "execution." + arg_name.removeprefix(
+                                        "accumulator."
+                                    )
+                                    aligned = _align(
+                                        state[c_key],
+                                        carrier_nodes[c_key].axes,
+                                        target_axes,
+                                    )
+                                    step_args[arg_name] = aligned.expand(
+                                        tuple(step_sizes[a] for a in target_axes)
+                                    )
+                                else:
+                                    sliced = slice_tensor(
+                                        inputs[arg_name],
+                                        problem.spec.inputs[arg_name].axes,
+                                        locs,
+                                    )
+                                    step_args[arg_name] = _align(
+                                        sliced,
+                                        problem.spec.inputs[arg_name].axes,
+                                        target_axes,
+                                    )
+                            raw_next = _execute_region(
+                                problem.map_fold_combine,
+                                step_args,
+                                axis_origins={
+                                    a: s for a, (s, _) in locs.items()
+                                },
+                                axis_sizes=step_sizes,
+                            )
+                            state = {
+                                k: _align(
+                                    v,
+                                    problem.map_fold_combine.nodes[
+                                        dict(problem.map_fold_combine.results)[
+                                            k
+                                        ]
+                                    ].axes,
+                                    carrier_nodes[k].axes,
+                                )
+                                for k, v in raw_next.items()
+                            }
+                    elif stage.mode is FoldMode.INTRA_TREE:
+                        chunk_states: list[dict[str, Any]] = []
+                        for t_idx in range(t_start, t_end):
+                            elem_start = t_idx * fold_part.tile
+                            elem_size = min(
+                                fold_part.tile, fold_part.extent - elem_start
+                            )
+                            locs = owner_loc | {
+                                fold_part.axis: (elem_start, elem_size)
+                            }
+                            step_sizes = sizes | {
+                                a: sz for a, (_, sz) in locs.items()
+                            }
+                            tile_in = {
+                                arg_name: slice_tensor(
+                                    inputs[arg_name],
+                                    problem.spec.inputs[arg_name].axes,
+                                    locs,
+                                )
+                                for arg_name, _ in problem.map_fold.arguments
+                            }
+                            raw_chunk = _execute_region(
+                                problem.map_fold,
+                                tile_in,
+                                axis_origins={
+                                    a: s for a, (s, _) in locs.items()
+                                },
+                                axis_sizes=step_sizes,
+                            )
+                            chunk_states.append(
+                                {
+                                    k: _align(
+                                        v,
+                                        problem.map_fold.nodes[
+                                            dict(problem.map_fold.results)[k]
+                                        ].axes,
+                                        carrier_nodes[k].axes,
+                                    )
+                                    for k, v in raw_chunk.items()
+                                }
+                            )
+                        state = combine_many(
+                            chunk_states, owner_sizes, tree=True
+                        )
+                    else:
+                        raise NotImplementedError(
+                            f"unsupported FoldMode {stage.mode!r}"
+                        )
+
+                    target_store = (
+                        partials[p_idx] if stage.partitioned else carrier
+                    )
+                    for k, val in state.items():
+                        c_idx = tuple(
+                            slice(owner_loc[a][0], sum(owner_loc[a]))
+                            if a in owner_loc
+                            else slice(None)
+                            for a in carrier_nodes[k].axes
+                        )
+                        target_store[k][c_idx] = val
+
+                    if stage.epilogue_region == "project_output":
+                        project_owner_tile(
+                            state, owner_loc, owner_sizes, outputs
+                        )
+
+        elif isinstance(stage, FoldStage):
+            part_count = int(stage.partitions)
+            carrier = combine_many(
+                partials[:part_count],
+                sizes,
+                tree=problem.execution_commutative,
+            )
+
+        elif isinstance(stage, ScanStage):
+            part_count = int(stage.partitions)
+            checkpoints = []
+            running = expanded_identity(sizes)
+            for p_idx in range(part_count):
+                if stage.save_checkpoints:
+                    checkpoints.append(
+                        {k: v.clone() for k, v in running.items()}
+                    )
+                running = combine_carriers(running, partials[p_idx], sizes)
+            carrier = running
+
+        elif isinstance(stage, MapStage) and stage.direction == "forward":
+            batch_ranges = tuple(_ranges(ax) for ax in stage.axes)
+            for owner_spans in itertools.product(*batch_ranges):
+                owner_loc = {
+                    ax.axis: span
+                    for ax, span in zip(stage.axes, owner_spans, strict=True)
+                }
+                owner_sizes = sizes | {
+                    axis: span[1] for axis, span in owner_loc.items()
+                }
+                state_tile = {
+                    k: slice_tensor(v, carrier_nodes[k].axes, owner_loc)
+                    for k, v in carrier.items()
+                }
+                project_owner_tile(state_tile, owner_loc, owner_sizes, outputs)
+
+        elif isinstance(stage, MapStage) and stage.direction == "backward":
+            assert grad_output is not None
+            embed_region = problem.embed_output_vjp
+            if embed_region is None:
+                raise ValueError("backward PrimitivePlan requires embed_output_vjp")
+            accumulator = {}
+            batch_ranges = tuple(_ranges(ax) for ax in stage.axes)
+            for owner_spans in itertools.product(*batch_ranges):
+                owner_loc = {
+                    ax.axis: span
+                    for ax, span in zip(stage.axes, owner_spans, strict=True)
+                }
+                owner_sizes = sizes | {
+                    axis: span[1] for axis, span in owner_loc.items()
+                }
+                embed_args: dict[str, Any] = {}
+                for arg_name, nid in embed_region.arguments:
+                    arg_axes = embed_region.nodes[nid].axes
+                    if arg_name.startswith("saved_execution."):
+                        c_key = "execution." + arg_name.removeprefix(
+                            "saved_execution."
+                        )
+                        src = slice_tensor(
+                            carrier[c_key], carrier_nodes[c_key].axes, owner_loc
+                        )
+                        embed_args[arg_name] = _align(
+                            src, carrier_nodes[c_key].axes, arg_axes
+                        )
+                    else:
+                        g_key = arg_name.removeprefix("grad_output.")
+                        src = slice_tensor(grad_output[g_key], arg_axes, owner_loc)
+                        embed_args[arg_name] = src
+                tile_acc = _execute_region(
+                    embed_region,
+                    embed_args,
+                    axis_origins={a: s for a, (s, _) in owner_loc.items()},
+                    axis_sizes=owner_sizes,
+                )
+                for acc_name, acc_val in tile_acc.items():
+                    acc_node = embed_region.nodes[
+                        dict(embed_region.results)[acc_name]
+                    ]
+                    if acc_name not in accumulator:
+                        accumulator[acc_name] = torch.empty(
+                            tuple(sizes[a] for a in acc_node.axes),
+                            dtype=acc_val.dtype,
+                            device=acc_val.device,
+                        )
+                    idx = tuple(
+                        slice(owner_loc[a][0], sum(owner_loc[a]))
+                        if a in owner_loc
+                        else slice(None)
+                        for a in acc_node.axes
+                    )
+                    accumulator[acc_name][idx] = acc_val
+
+        elif (
+            isinstance(stage, (MapFoldStage, MapScanStage))
+            and stage.direction == "backward"
+        ):
+            is_scan = isinstance(stage, MapScanStage)
+            finalize_region = (
+                problem.map_finalize_map_vjp_accumulate
+                if is_scan
+                else problem.map_finalize_map_vjp
+            )
+            if finalize_region is None:
+                raise ValueError(
+                    "backward PrimitivePlan is missing its finalize region"
+                )
+            loop_axis = stage.scan_axis if is_scan else stage.fold_axis
+            loop_programs = int(stage.partitions)
+            loop_part = AxisPartition(
+                loop_axis.axis,
+                loop_axis.extent,
+                loop_axis.tile,
+                loop_programs,
+            )
+            outer_axes = stage.batch_axes
+            outer_ranges = tuple(_ranges(ax) for ax in outer_axes)
+            results_map = dict(finalize_region.results)
+            outputs_meta = {out.name: out for out in stage.outputs}
+
+            gradients = {}
+            for in_name, spec in problem.spec.inputs.items():
+                if not spec.differentiable:
+                    continue
+                if f"partial_grad_input.{in_name}" in results_map:
+                    gradients[in_name] = torch.zeros_like(inputs[in_name])
+
+            for outer_spans in itertools.product(*outer_ranges):
+                outer_loc = {
+                    ax.axis: span
+                    for ax, span in zip(outer_axes, outer_spans, strict=True)
+                }
+                outer_sizes = sizes | {
+                    axis: span[1] for axis, span in outer_loc.items()
+                }
+                for lp_idx in range(loop_programs):
+                    t_start, t_end = loop_part.tile_span(lp_idx)
+                    prefix_state: dict[str, Any] = {}
+                    if is_scan:
+                        if checkpoints:
+                            prefix_state = {
+                                k: slice_tensor(
+                                    v, carrier_nodes[k].axes, outer_loc
+                                )
+                                for k, v in checkpoints[lp_idx].items()
+                            }
+                        else:
+                            prefix_state = expanded_identity(outer_sizes)
+
+                    persistent: dict[str, Any] = {}
+                    for in_name in gradients:
+                        res_name = f"partial_grad_input.{in_name}"
+                        res_node = finalize_region.nodes[results_map[res_name]]
+                        meta = outputs_meta.get(in_name)
+                        is_persistent = (
+                            meta.lifetime is LocalLifetime.PERSISTENT
+                            if meta is not None
+                            else loop_part.axis not in res_node.axes
+                        )
+                        if is_persistent:
+                            persistent[in_name] = torch.zeros(
+                                tuple(outer_sizes[a] for a in res_node.axes),
+                                dtype=dtypes[res_node.dtype],
+                                device=device,
+                            )
+
+                    for t_idx in range(t_start, t_end):
+                        elem_start = t_idx * loop_part.tile
+                        elem_size = min(
+                            loop_part.tile, loop_part.extent - elem_start
+                        )
+                        locs = outer_loc | {
+                            loop_part.axis: (elem_start, elem_size)
+                        }
+                        step_sizes = sizes | {
+                            a: sz for a, (_, sz) in locs.items()
+                        }
+                        step_args = {}
+                        for arg_name, nid in finalize_region.arguments:
+                            arg_axes = finalize_region.nodes[nid].axes
+                            if arg_name.startswith("accumulator."):
+                                assert problem.embed_output_vjp is not None
+                                acc_node = problem.embed_output_vjp.nodes[
+                                    dict(problem.embed_output_vjp.results)[
+                                        arg_name
+                                    ]
+                                ]
+                                src = slice_tensor(
+                                    accumulator[arg_name], acc_node.axes, locs
+                                )
+                                step_args[arg_name] = _align(
+                                    src, acc_node.axes, arg_axes
+                                )
+                            elif arg_name.startswith("prefix."):
+                                c_key = "execution." + arg_name.removeprefix(
+                                    "prefix."
+                                )
+                                aligned = _align(
+                                    prefix_state[c_key],
+                                    carrier_nodes[c_key].axes,
+                                    arg_axes,
+                                )
+                                step_args[arg_name] = aligned.expand(
+                                    tuple(step_sizes[a] for a in arg_axes)
+                                )
+                            else:
+                                src = slice_tensor(
+                                    inputs[arg_name],
+                                    problem.spec.inputs[arg_name].axes,
+                                    locs,
+                                )
+                                step_args[arg_name] = _align(
+                                    src,
+                                    problem.spec.inputs[arg_name].axes,
+                                    arg_axes,
+                                )
+
+                        step_out = _execute_region(
+                            finalize_region,
+                            step_args,
+                            axis_origins={a: s for a, (s, _) in locs.items()},
+                            axis_sizes=step_sizes,
+                        )
+                        if is_scan:
+                            for res_name, val in step_out.items():
+                                if res_name.startswith("updated_prefix."):
+                                    c_key = (
+                                        "execution."
+                                        + res_name.removeprefix(
+                                            "updated_prefix."
+                                        )
+                                    )
+                                    src_axes = finalize_region.nodes[
+                                        results_map[res_name]
+                                    ].axes
+                                    prefix_state[c_key] = _align(
+                                        val,
+                                        src_axes,
+                                        carrier_nodes[c_key].axes,
+                                    )
+
+                        for in_name, dest in gradients.items():
+                            res_name = f"partial_grad_input.{in_name}"
+                            if res_name not in step_out:
+                                continue
+                            contrib = step_out[res_name]
+                            if in_name in persistent:
+                                persistent[in_name] = (
+                                    persistent[in_name] + contrib
+                                )
+                            else:
+                                meta = outputs_meta.get(in_name)
+                                mode = (
+                                    meta.commit_mode
+                                    if meta is not None
+                                    else CommitMode.ATOMIC_ADD_RELAXED
+                                )
+                                g_idx = tuple(
+                                    slice(locs[a][0], sum(locs[a]))
+                                    if a in locs
+                                    else slice(None)
+                                    for a in problem.spec.inputs[in_name].axes
+                                )
+                                if mode is CommitMode.STORE:
+                                    dest[g_idx] = contrib
+                                else:
+                                    dest[g_idx] += contrib
+
+                    for in_name, contrib in persistent.items():
+                        meta = outputs_meta.get(in_name)
+                        mode = (
+                            meta.commit_mode
+                            if meta is not None
+                            else CommitMode.ATOMIC_ADD_RELAXED
+                        )
+                        if mode is CommitMode.STORE and t_start == t_end:
+                            continue
+                        g_idx = tuple(
+                            slice(outer_loc[a][0], sum(outer_loc[a]))
+                            if a in outer_loc
+                            else slice(None)
+                            for a in problem.spec.inputs[in_name].axes
+                        )
+                        if mode is CommitMode.STORE:
+                            gradients[in_name][g_idx] = contrib
+                        else:
+                            gradients[in_name][g_idx] += contrib
+        else:
+            raise NotImplementedError(
+                f"unsupported primitive stage {stage!r}"
+            )
+
+    if not outputs and carrier:
+        outputs = dict(carrier)
+    return outputs, gradients

@@ -24,8 +24,19 @@ def compile_stage(backend, prepared, stage):
     forward, backward = implementation.forward, implementation.backward
     directory = tempfile.TemporaryDirectory(prefix="cutilereduce-stage-")
     if stage.slot == "forward":
+        save_ckpt = (
+            any(
+                b.name == "checkpoint_execution"
+                for b in forward.implementation.buffers
+            )
+            and backward is not None
+        )
         module = _load_source(
-            emit_cutile_source(forward, save_execution=backward is not None),
+            emit_cutile_source(
+                forward,
+                save_execution=backward is not None,
+                save_checkpoints=save_ckpt,
+            ),
             directory.name,
             "_forward",
         )

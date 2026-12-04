@@ -148,7 +148,7 @@ The default compares a full-tile baseline and an independently tuned composition
 against eager PyTorch and CPU SDPA, for forward and forward+backward. It uses FP32,
 one head, length 4096, dimension 32, and 1/2/4 threads. At each thread count it
 analytically prunes forward and finalize choices separately, then empirically
-times up to three candidates per stage/interface and composes compatible winners.
+times up to ten candidates per stage/interface and composes compatible winners.
 CPU embed currently has one implementation, which is validated and timed once.
 Each tuned winner is compared at the thread count used to select it.
 

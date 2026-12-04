@@ -1,70 +1,91 @@
-"""Bound recursive schedule IR shared by analysis and native emission."""
+"""CPU-private recursive loop IR consumed by native C++ code emission."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
-from .templates import Iteration, MapFoldRegion, RegionCall, Reference, FoldTopology
 
-class BoundLoopKind(Enum):
+from cutilereduce.experimental.planning.templates import (
+    FoldTopology,
+    Iteration,
+    MapFoldRegion,
+    Reference,
+    RegionCall,
+)
+
+
+class CpuLoopKind(Enum):
     SERIAL = "serial"
     PARALLEL = "parallel"
     VECTORIZED = "vectorized"
 
 
-class BoundStorage(Enum):
+class CpuStorage(Enum):
     PRIVATE = "private"
     THREAD_LOCAL = "thread_local"
     MATERIALIZED = "materialized"
 
+
 @dataclass(frozen=True)
-class BoundIteration:
+class CpuIteration:
     logical: Iteration
     extent: int
     grain: int
     count: int
-    loop: BoundLoopKind
+    loop: CpuLoopKind
 
 
-class BoundExpr:
+class CpuExpr:
     pass
 
 
 @dataclass(frozen=True)
-class BoundLeaf(BoundExpr):
+class CpuLeaf(CpuExpr):
     expression: MapFoldRegion | RegionCall | Reference
 
 
 @dataclass(frozen=True)
-class BoundLoop(BoundExpr):
-    iteration: BoundIteration
-    body: BoundExpr
+class CpuLoop(CpuExpr):
+    iteration: CpuIteration
+    body: CpuExpr
     operation: str
     topology: FoldTopology | None = None
     reorder: bool = False
 
 
 @dataclass(frozen=True)
-class BoundBinding:
+class CpuBinding:
     name: str
-    expression: BoundExpr
-    storage: BoundStorage
+    expression: CpuExpr
+    storage: CpuStorage
 
 
 @dataclass(frozen=True)
-class BoundStage:
+class CpuStage:
     name: str
-    bindings: tuple[BoundBinding, ...]
+    bindings: tuple[CpuBinding, ...]
     tile_sizes: tuple[tuple[str, int], ...] = ()
     scratch_bytes: int = 0
 
 
-
 @dataclass(frozen=True)
-class BoundPlan:
+class CpuScheduledPlan:
     source: Any
     sizes: tuple[tuple[str, int], ...]
     target: Any
-    forward: tuple[BoundStage, ...]
-    backward: tuple[BoundStage, ...]
+    forward: tuple[CpuStage, ...]
+    backward: tuple[CpuStage, ...]
+
+
+__all__ = [
+    "CpuBinding",
+    "CpuExpr",
+    "CpuIteration",
+    "CpuLeaf",
+    "CpuLoop",
+    "CpuLoopKind",
+    "CpuScheduledPlan",
+    "CpuStage",
+    "CpuStorage",
+]

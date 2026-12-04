@@ -1,10 +1,38 @@
 import pytest
 
-from cutilereduce.experimental import Add, Affine, AffineLWS, ContractionPrecision, FinalizeContext, FoldMaps, FoldFactor, FoldOperator, FoldSpec, LogSumExp, LogWeightedSum, Monoid, Product, StructuredValue, TensorBuilder, TensorField, TensorSpec, TensorStructure
-from cutilereduce.experimental.ir.core import ContractionAxes
-from cutilereduce.experimental.compiler.fold import compile_fold, compile_fold_backward, compile_fold_forward, compile_map_finalize_vjp_region
-from cutilereduce.experimental.ir.passes import discover_contractions, optimize_program
+from cutilereduce.experimental import (
+    Add,
+    Affine,
+    AffineLWS,
+    ContractionPrecision,
+    FinalizeContext,
+    FoldFactor,
+    FoldMaps,
+    FoldOperator,
+    FoldSpec,
+    LogSumExp,
+    LogWeightedSum,
+    Monoid,
+    PrecisionPolicy,
+    Product,
+    StructuredValue,
+    TensorBuilder,
+    TensorField,
+    TensorSpec,
+    TensorStructure,
+    trace_scope,
+)
+from cutilereduce.experimental.algebra.add import ScalarRecord
 from cutilereduce.experimental.algebra.lowering import lower_fold, lower_scan
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.compiler.fold import (
+    compile_fold_backward,
+    compile_fold_forward,
+    compile_map_finalize_vjp_region,
+)
+from cutilereduce.experimental.ir import axis_index, constant, contract, where
+from cutilereduce.experimental.ir.core import ContractionAxes
+from cutilereduce.experimental.ir.passes import discover_contractions, optimize_program
 
 
 def attention_spec():
@@ -19,44 +47,47 @@ def attention_spec():
     )
 
 
-def attention_map(ctx, inputs):
-    scores = ctx.contract(
+def attention_map(inputs):
+    scores = contract(
         inputs["query"], inputs["key"], over=("dqk",), dtype="float32"
     )
-    return StructuredValue(
-        {"log_weight": scores, "value": ctx.cast(inputs["value"], "float32")}
+    return LWSFactor(
+        log_weight=scores,
+        value=inputs["value"].cast("float32"),
     )
 
 
-class GenericAddMonoid(Monoid[StructuredValue]):
+class GenericAddMonoid(Monoid[ScalarRecord]):
     commutative = True
 
     def __init__(self):
-        self.structure = TensorStructure({"value": TensorField(dtype="float32")})
+        self.structure = TensorStructure(
+            {"value": TensorField(dtype="float32")},
+            record_type=ScalarRecord,
+        )
 
-    def identity(self, ctx):
-        return StructuredValue({"value": ctx.constant(0.0)})
+    def identity(self) -> ScalarRecord:
+        return ScalarRecord(value=constant(0.0))
 
-    def combine(self, ctx, left, right):
-        del ctx
-        return StructuredValue({"value": left["value"] + right["value"]})
+    def combine(self, left: ScalarRecord, right: ScalarRecord) -> ScalarRecord:
+        return ScalarRecord(value=left.value + right.value)
 
 
 def test_generic_fold_and_scan_are_derived_from_combine():
     monoid = GenericAddMonoid()
     ctx = TensorBuilder(("b", "f"))
-    values = StructuredValue({"value": ctx.input("values", ("b", "f"), "float32")})
-    initial = StructuredValue({"value": ctx.input("initial", ("b",), "float32")})
+    values = ScalarRecord(value=ctx.input("values", ("b", "f"), "float32"))
+    initial = ScalarRecord(value=ctx.input("initial", ("b",), "float32"))
 
     folded = lower_fold(ctx, monoid, values, fold_axes=("f",))
     scanned = lower_scan(ctx, monoid, values, scan_axis="f", initial=initial)
 
-    assert folded["value"].node.op == "associative_fold"
-    assert scanned.prefixes["value"].node.op == "associative_scan_prefix"
-    assert scanned.prefixes["value"].axes == ("b", "f")
-    assert scanned.final["value"].node.op == "associative_scan_final"
-    assert scanned.final["value"].axes == ("b",)
-    region = scanned.final["value"].node.attribute("combine_region")
+    assert folded.value.node.op == "associative_fold"
+    assert scanned.prefixes.value.node.op == "associative_scan_prefix"
+    assert scanned.prefixes.value.axes == ("b", "f")
+    assert scanned.final.value.node.op == "associative_scan_final"
+    assert scanned.final.value.axes == ("b",)
+    region = scanned.final.value.node.attribute("combine_region")
     assert any(node.op == "add" for node in region.nodes)
 
 
@@ -75,21 +106,22 @@ def test_axis_index_and_factor_mask_validation():
         fold_axes=("f",),
     )
 
-    def invalid_map(builder, inputs):
+    def invalid_map(inputs):
         return FoldFactor(
-            StructuredValue({"value": inputs["x"]}),
-            where=builder.compare("greater", builder.axis_index("d"), 0),
+            ScalarRecord(value=inputs["x"]),
+            where=axis_index("d") > 0,
         )
 
     with pytest.raises(ValueError, match="batch and fold axes"):
-        compile_fold(spec, Add(("d",)), invalid_map)
+        compile_fold_forward(spec, Add(("d",)), invalid_map, save_for_backward=False)
 
 
 def test_attention_fold_lowers_weighted_values_to_one_batched_gemm():
-    program = compile_fold(
+    program = compile_fold_forward(
         attention_spec(),
         LogWeightedSum(("dv",)),
         attention_map,
+        save_for_backward=False,
     )
 
     assert len(program.contractions) == 2
@@ -117,10 +149,17 @@ def test_contraction_precision_is_explicit_and_survives_algebra_lowering():
         accumulator_dtype="float32",
         allow_operand_rounding=True,
     )
-    program = compile_fold(
+    policy = PrecisionPolicy(
+        matmul_operand_dtype="bfloat16",
+        matmul_accumulator_dtype="float32",
+        allow_matmul_rounding=True,
+    )
+    program = compile_fold_forward(
         attention_spec(),
-        LogWeightedSum(("dv",), contraction_precision=tensor_core_bf16),
+        LogWeightedSum(("dv",)),
         attention_map,
+        save_for_backward=False,
+        precision=policy,
     )
 
     weighted_value = program.contractions[-1]
@@ -145,16 +184,12 @@ def test_contraction_precision_is_explicit_and_survives_algebra_lowering():
 def test_fold_operator_builds_the_logical_planning_contract():
     algebra = LogWeightedSum(("dv",))
 
-    def output_function(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
-
     operator = FoldOperator(
         spec=attention_spec(),
         algebra=algebra,
         maps=FoldMaps(
             to_factor=attention_map,
-            to_output=output_function,
+            to_output=lambda semantic: semantic.value,
         ),
     )
     lowered = operator.lower()
@@ -200,11 +235,10 @@ def test_affine_operator_exposes_prefix_planning_capability():
         fold_axes=("f",),
     )
 
-    def map_function(ctx, inputs):
-        del ctx
+    def map_function(inputs):
         return algebra.value(
-            acting=StructuredValue({"value": inputs["scale"]}),
-            payload=StructuredValue({"value": inputs["payload"]}),
+            acting=ScalarRecord(value=inputs["scale"]),
+            payload=ScalarRecord(value=inputs["payload"]),
         )
 
     operator = FoldOperator(
@@ -237,10 +271,11 @@ def test_commutative_semantic_algebra_rejects_prefix_finalize():
 
 
 def test_attention_program_never_materializes_broadcast_value_factors():
-    program = compile_fold(
+    program = compile_fold_forward(
         attention_spec(),
         LogWeightedSum(("dv",)),
         attention_map,
+        save_for_backward=False,
     )
 
     assert all(set(node.axes) != {"h", "l", "g", "r", "dv"} for node in program.nodes)
@@ -253,10 +288,11 @@ def test_attention_program_never_materializes_broadcast_value_factors():
 
 
 def test_reductions_and_materialization_boundaries_are_explicit():
-    program = compile_fold(
+    program = compile_fold_forward(
         attention_spec(),
         LogWeightedSum(("dv",)),
         attention_map,
+        save_for_backward=False,
     )
 
     assert [(node.op, node.attribute("over")) for node in program.reductions] == [
@@ -325,36 +361,30 @@ def test_masked_product_without_single_operand_masking_axes_stays_generic():
 def test_lws_exposes_phi_and_execution_combine_lowerings():
     ctx = TensorBuilder(("b", "d"))
     algebra = LogWeightedSum(("d",))
-    identity = algebra.execution.identity(ctx)
-    assert identity["maximum"].axes == ()
-    assert identity["normalizer"].axes == ()
-    assert identity["numerator"].axes == ("d",)
+    with trace_scope(ctx):
+        identity = algebra.execution.identity()
+        assert identity.maximum.axes == ()
+        assert identity.normalizer.axes == ()
+        assert identity.numerator.axes == ("d",)
 
-    left = algebra.to_execution(
-        ctx,
-        StructuredValue(
-            {
-                "log_weight": ctx.input("left_weight", ("b",), "float32"),
-                "value": ctx.input("left_value", ("b", "d"), "float32"),
-            }
-        ),
-    )
-    right = algebra.to_execution(
-        ctx,
-        StructuredValue(
-            {
-                "log_weight": ctx.input("right_weight", ("b",), "float32"),
-                "value": ctx.input("right_value", ("b", "d"), "float32"),
-            }
-        ),
-    )
-
-    combined = algebra.execution.combine(ctx, left, right)
+        left = algebra.to_execution(
+            LWSFactor(
+                log_weight=ctx.input("left_weight", ("b",), "float32"),
+                value=ctx.input("left_value", ("b", "d"), "float32"),
+            )
+        )
+        right = algebra.to_execution(
+            LWSFactor(
+                log_weight=ctx.input("right_weight", ("b",), "float32"),
+                value=ctx.input("right_value", ("b", "d"), "float32"),
+            )
+        )
+        combined = algebra.execution.combine(left, right)
 
     assert set(combined.fields) == {"maximum", "normalizer", "numerator"}
-    assert combined["maximum"].axes == ("b",)
-    assert combined["normalizer"].axes == ("b",)
-    assert combined["numerator"].axes == ("b", "d")
+    assert combined.maximum.axes == ("b",)
+    assert combined.normalizer.axes == ("b",)
+    assert combined.numerator.axes == ("b", "d")
 
 
 def test_lws_backward_uses_an_lws_accumulator():
@@ -403,9 +433,8 @@ def test_lws_backward_uses_an_lws_accumulator():
 def test_lws_output_map_projects_payload_and_derives_semantic_cotangent():
     algebra = LogWeightedSum(("dv",))
 
-    def output_function(ctx, semantic):
-        del ctx
-        return StructuredValue({"output": semantic["value"]})
+    def output_function(semantic):
+        return {"output": semantic.value}
 
     forward = compile_fold_forward(
         attention_spec(),
@@ -457,19 +486,17 @@ def test_cross_entropy_product_lowers_lse_and_add_from_one_map_graph():
     assert algebra.accumulator.commutative
     assert algebra.finalize_context is FinalizeContext.NONE
 
-    def map_function(ctx, inputs):
-        logits = ctx.contract(inputs["context"], inputs["targets"], over=("d",))
-        target_logits = ctx.where(
-            inputs["is_target"],
-            logits,
-            ctx.full(logits.axes, 0.0),
-        )
+    def map_function(inputs):
+        logits = contract(inputs["context"], inputs["targets"], over=("d",))
+        target_logits = where(inputs["is_target"], logits, 0.0)
         return algebra.value(
-            normalizer=StructuredValue({"value": logits}),
-            target=StructuredValue({"value": target_logits}),
+            normalizer=ScalarRecord(value=logits),
+            target=ScalarRecord(value=target_logits),
         )
 
-    program = compile_fold(spec, algebra, map_function)
+    program = compile_fold_forward(
+        spec, algebra, map_function, save_for_backward=False
+    )
 
     assert len(program.contractions) == 1
     assert [node.op for node in program.reductions] == [
@@ -495,16 +522,12 @@ def test_cross_entropy_backward_composes_finalize_with_map_vjp():
     )
     algebra = Product(normalizer=LogSumExp(), target=Add())
 
-    def map_function(ctx, inputs):
-        logits = ctx.contract(inputs["context"], inputs["targets"], over=("d",))
-        target_logits = ctx.where(
-            inputs["is_target"],
-            logits,
-            ctx.full(logits.axes, 0.0),
-        )
+    def map_function(inputs):
+        logits = contract(inputs["context"], inputs["targets"], over=("d",))
+        target_logits = where(inputs["is_target"], logits, 0.0)
         return algebra.value(
-            normalizer=StructuredValue({"value": logits}),
-            target=StructuredValue({"value": target_logits}),
+            normalizer=ScalarRecord(value=logits),
+            target=ScalarRecord(value=target_logits),
         )
 
     forward = compile_fold_forward(spec, algebra, map_function)
@@ -553,19 +576,11 @@ def test_cross_entropy_map_finalize_vjp_is_an_independent_region():
     )
     algebra = Product(normalizer=LogSumExp(), target=Add())
 
-    def map_function(ctx, inputs):
-        logits = ctx.contract(inputs["context"], inputs["targets"], over=("d",))
+    def map_function(inputs):
+        logits = contract(inputs["context"], inputs["targets"], over=("d",))
         return algebra.value(
-            normalizer=StructuredValue({"value": logits}),
-            target=StructuredValue(
-                {
-                    "value": ctx.where(
-                        inputs["is_target"],
-                        logits,
-                        ctx.full(logits.axes, 0.0),
-                    )
-                }
-            ),
+            normalizer=ScalarRecord(value=logits),
+            target=ScalarRecord(value=where(inputs["is_target"], logits, 0.0)),
         )
 
     program = compile_map_finalize_vjp_region(spec, algebra, map_function)
@@ -583,8 +598,6 @@ def test_cross_entropy_map_finalize_vjp_is_an_independent_region():
         "partial_grad_input.context",
         "partial_grad_input.targets",
     }
-    # The context is shared across the local v-region, so its partial
-    # cotangent sums that axis.  Per-v target cotangents retain it.
     assert program.output_node("partial_grad_input.context").axes == ("b", "d")
     assert program.output_node("partial_grad_input.targets").axes == ("v", "d")
 
@@ -604,14 +617,15 @@ def test_affine_fold_is_an_ordered_semidirect_scan():
     assert algebra.accumulator.commutative
     assert algebra.finalize_context is FinalizeContext.PREFIX
 
-    def map_function(ctx, inputs):
-        del ctx
+    def map_function(inputs):
         return algebra.value(
-            acting=StructuredValue({"value": inputs["scale"]}),
-            payload=StructuredValue({"value": inputs["payload"]}),
+            acting=ScalarRecord(value=inputs["scale"]),
+            payload=ScalarRecord(value=inputs["payload"]),
         )
 
-    program = compile_fold(spec, algebra, map_function)
+    program = compile_fold_forward(
+        spec, algebra, map_function, save_for_backward=False
+    )
 
     assert len(program.scans) == 1
     scan = program.scans[0]
@@ -631,17 +645,18 @@ def test_affine_accumulator_combines_distinct_prefix_contributions():
 
     def affine_value(prefix: str):
         return algebra.value(
-            acting=StructuredValue(
-                {"value": ctx.input(f"{prefix}.scale", ("b",), "float32")}
+            acting=ScalarRecord(
+                value=ctx.input(f"{prefix}.scale", ("b",), "float32")
             ),
-            payload=StructuredValue(
-                {"value": ctx.input(f"{prefix}.payload", ("b", "d"), "float32")}
+            payload=ScalarRecord(
+                value=ctx.input(f"{prefix}.payload", ("b", "d"), "float32")
             ),
         )
 
-    left = algebra.embed(ctx, affine_value("p0"), affine_value("g0"))
-    right = algebra.embed(ctx, affine_value("p1"), affine_value("g1"))
-    combined = algebra.accumulator.combine(ctx, left, right)
+    with trace_scope(ctx):
+        left = algebra.embed(affine_value("p0"), affine_value("g0"))
+        right = algebra.embed(affine_value("p1"), affine_value("g1"))
+        combined = algebra.accumulator.combine(left, right)
 
     acting = combined["acting"]
     payload = combined["payload"]
@@ -663,11 +678,10 @@ def test_affine_map_finalize_vjp_uses_explicit_prefix():
     )
     algebra = Affine(("d",))
 
-    def map_function(ctx, inputs):
-        del ctx
+    def map_function(inputs):
         return algebra.value(
-            acting=StructuredValue({"value": inputs["scale"]}),
-            payload=StructuredValue({"value": inputs["payload"]}),
+            acting=ScalarRecord(value=inputs["scale"]),
+            payload=ScalarRecord(value=inputs["payload"]),
         )
 
     program = compile_map_finalize_vjp_region(spec, algebra, map_function)
@@ -720,23 +734,22 @@ def test_affine_lws_fold_reweights_then_normalizes_payload():
     )
     algebra = AffineLWS(("d",))
 
-    def map_function(ctx, inputs):
-        del ctx
+    def map_function(inputs):
         return algebra.value(
-            acting=StructuredValue({"value": inputs["scale"]}),
-            payload=StructuredValue(
-                {
-                    "log_weight": inputs["log_weight"],
-                    "value": inputs["value"],
-                }
+            acting=ScalarRecord(value=inputs["scale"]),
+            payload=LWSFactor(
+                log_weight=inputs["log_weight"],
+                value=inputs["value"],
             ),
         )
 
-    def output_function(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["payload"]["value"]})
-
-    program = compile_fold(spec, algebra, map_function, output_function=output_function)
+    program = compile_fold_forward(
+        spec,
+        algebra,
+        map_function,
+        output_function=lambda semantic: semantic["payload"].value,
+        save_for_backward=False,
+    )
 
     assert len(program.scans) == 1
     assert any(node.op == "reduce_max" for node in program.nodes)
@@ -757,24 +770,20 @@ def test_affine_lws_projected_backward_uses_lws_accumulator():
     )
     algebra = AffineLWS(("d",))
 
-    def map_function(ctx, inputs):
-        del ctx
+    def map_function(inputs):
         return algebra.value(
-            acting=StructuredValue({"value": inputs["scale"]}),
-            payload=StructuredValue(
-                {
-                    "log_weight": inputs["log_weight"],
-                    "value": inputs["value"],
-                }
+            acting=ScalarRecord(value=inputs["scale"]),
+            payload=LWSFactor(
+                log_weight=inputs["log_weight"],
+                value=inputs["value"],
             ),
         )
 
-    def output_function(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["payload"]["value"]})
-
     program = compile_map_finalize_vjp_region(
-        spec, algebra, map_function, output_function=output_function
+        spec,
+        algebra,
+        map_function,
+        output_function=lambda semantic: semantic["payload"].value,
     )
     input_names = {
         node.attribute("name") for node in program.nodes if node.op == "input"

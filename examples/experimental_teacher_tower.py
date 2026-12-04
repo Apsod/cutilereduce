@@ -1,6 +1,18 @@
 """A static student–teacher tower with branch-local teacher gradient cuts."""
 
-from cutilereduce.experimental import Add, FoldMaps, FoldOperator, FoldSpec, LogSumExp, LogWeightedSum, Product, StructuredValue, TensorSpec
+from cutilereduce.experimental import (
+    Add,
+    FoldOperator,
+    FoldSpec,
+    LogSumExp,
+    LogWeightedSum,
+    Product,
+    TensorSpec,
+    fold,
+)
+from cutilereduce.experimental.algebra.add import ScalarRecord
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.ir import axis_index, where
 
 
 def make_teacher_tower(num_predictors: int = 3) -> FoldOperator:
@@ -26,50 +38,41 @@ def make_teacher_tower(num_predictors: int = 3) -> FoldOperator:
         },
         batch_axes=("b",),
         fold_axes=("r",),
+        inner_axes=(),
     )
 
-    def to_factor(ctx, inputs):
+    def read_losses(semantic):
+        losses = {
+            f"loss_{i}": semantic[f"normalizer_{i}"].value
+            - semantic[
+                f"expectation_{i}" if i < num_predictors - 1 else "truth"
+            ].value
+            for i in range(num_predictors)
+        }
+        return {**losses, "total": sum(losses.values())}
+
+    @fold(spec=spec, algebra=algebra, read=read_losses)
+    def tower(inputs):
         logits = [inputs[f"logits_{i}"] for i in range(num_predictors)]
         components = {
-            f"normalizer_{i}": StructuredValue({"value": value})
+            f"normalizer_{i}": ScalarRecord(value=value)
             for i, value in enumerate(logits)
         }
         components.update(
             {
-                f"expectation_{i}": StructuredValue(
-                    {
-                        "log_weight": ctx.stop_gradient(logits[i + 1]),
-                        "value": logits[i],
-                    }
+                f"expectation_{i}": LWSFactor(
+                    log_weight=logits[i + 1].detach(),
+                    value=logits[i],
                 )
                 for i in range(num_predictors - 1)
             }
         )
-        components["truth"] = StructuredValue(
-            {
-                "value": ctx.where(
-                    ctx.compare("eq", ctx.axis_index("r"), inputs["target"]),
-                    logits[-1],
-                    ctx.full(logits[-1].axes, 0.0),
-                )
-            }
+        components["truth"] = ScalarRecord(
+            value=where(axis_index("r") == inputs["target"], logits[-1], 0.0)
         )
         return algebra.value(**components)
 
-    def to_output(ctx, semantic):
-        del ctx
-        losses = {
-            f"loss_{i}": semantic[f"normalizer_{i}"]["value"]
-            - semantic[f"expectation_{i}" if i < num_predictors - 1 else "truth"][
-                "value"
-            ]
-            for i in range(num_predictors)
-        }
-        return StructuredValue({**losses, "total": sum(losses.values())})
-
-    return FoldOperator(
-        spec, algebra, maps=FoldMaps(to_factor=to_factor, to_output=to_output)
-    )
+    return tower
 
 
 if __name__ == "__main__":

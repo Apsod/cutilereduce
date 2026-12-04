@@ -3,7 +3,10 @@
 import pytest
 import torch
 
-from cutilereduce.experimental import Add, FoldMaps, FoldOperator, FoldSpec, LogSumExp, LogWeightedSum, Product, StructuredValue, TensorSpec
+from cutilereduce.experimental import Add, FoldMaps, FoldOperator, FoldSpec, LogSumExp, LogWeightedSum, Product, TensorSpec
+from cutilereduce.experimental.algebra.add import ScalarRecord
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.ir import contract, where
 from cutilereduce.experimental.backends.reference import _execute_region
 from cutilereduce.experimental.compiler.fold import compile_masked_map_fold_region
 from cutilereduce.experimental.ir.passes import program_to_region
@@ -60,24 +63,21 @@ def test_padded_add_reduces_only_valid_factor_gradients(scalar, product, empty):
     )
     algebra = Product(first=Add(), second=Add()) if product else Add()
 
-    def to_factor(ctx, inputs):
-        del ctx
+    def to_factor(inputs):
         value = inputs["x"] + inputs["offset"]
         if product:
             return algebra.value(
-                first=StructuredValue({"value": value}),
-                second=StructuredValue({"value": value * 2}),
+                first=ScalarRecord(value=value),
+                second=ScalarRecord(value=value * 2),
             )
-        return StructuredValue({"value": value})
+        return value
 
-    def to_output(ctx, semantic):
-        del ctx
-        value = (
-            semantic["first"]["value"] + semantic["second"]["value"]
+    def to_output(semantic):
+        return (
+            semantic["first"].value + semantic["second"].value
             if product
-            else semantic["value"]
+            else semantic.value
         )
-        return StructuredValue({"value": value})
 
     valid = torch.tensor([[True, True, False, False], [False, False, False, False]])
     if empty:
@@ -114,25 +114,20 @@ def test_padded_contraction_backward_matches_unpadded_reference(attention):
         algebra = Product(normalizer=LogSumExp(), target=Add())
     spec = FoldSpec(inputs=input_specs, batch_axes=("b",), fold_axes=("f",))
 
-    def to_factor(ctx, values):
-        logits = ctx.contract(values["context"], values["targets"], over=("d",))
+    def to_factor(values):
+        logits = contract(values["context"], values["targets"], over=("d",))
         if attention:
-            return StructuredValue({"log_weight": logits, "value": values["value"]})
+            return LWSFactor(log_weight=logits, value=values["value"])
         return algebra.value(
-            normalizer=StructuredValue({"value": logits}),
-            target=StructuredValue(
-                {"value": ctx.where(values["is_target"], logits, ctx.constant(0.0))}
-            ),
+            normalizer=ScalarRecord(value=logits),
+            target=ScalarRecord(value=where(values["is_target"], logits, 0.0)),
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue(
-            {
-                "value": semantic["value"]
-                if attention
-                else semantic["normalizer"]["value"] - semantic["target"]["value"]
-            }
+    def to_output(semantic):
+        return (
+            semantic.value
+            if attention
+            else semantic["normalizer"].value - semantic["target"].value
         )
 
     valid = torch.tensor(
@@ -177,9 +172,7 @@ def test_explicit_domain_requires_boolean_matching_shape():
         inputs={"x": TensorSpec(("b", "f"))}, batch_axes=("b",), fold_axes=("f",)
     )
     region = program_to_region(
-        compile_masked_map_fold_region(
-            spec, Add(), lambda ctx, inputs: StructuredValue({"value": inputs["x"]})
-        )
+        compile_masked_map_fold_region(spec, Add(), lambda inputs: inputs["x"])
     )
     for invalid in (torch.ones(2, 4), torch.ones(2, 3, dtype=torch.bool)):
         with pytest.raises(ValueError, match="domain validity"):

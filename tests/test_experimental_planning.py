@@ -1,6 +1,9 @@
 import pytest
 
-from cutilereduce.experimental import Add, Affine, FoldMaps, FoldOperator, FoldSpec, LogWeightedSum, StructuredValue, TensorSpec
+from cutilereduce.experimental import Add, Affine, FoldMaps, FoldOperator, FoldSpec, LogWeightedSum, TensorSpec
+from cutilereduce.experimental.algebra.add import ScalarRecord
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.ir import contract
 from cutilereduce.experimental.planning.scheduled import AtomicAdd, CommitMode, LocalLifetime, Parallel, SerialLoop, Store, schedule_backward_program, format_scheduled_program
 from cutilereduce.experimental.planning.templates import ArtifactKind, build_schedule_space, format_plan
 from cutilereduce.experimental.backends.cpu.schedule import CpuLoopKind, CpuScheduleConfig, CpuStageConfig, CpuTarget, format_cpu_schedule, schedule_cpu
@@ -17,12 +20,7 @@ def _add_problem():
         batch_axes=("b",),
         fold_axes=("f",),
     )
-
-    def to_factor(ctx, inputs):
-        del ctx
-        return StructuredValue({"value": inputs["x"]})
-
-    return FoldOperator(spec, Add(), FoldMaps(to_factor)).lower()
+    return FoldOperator(spec, Add(), FoldMaps(lambda inputs: inputs["x"])).lower()
 
 
 def _affine_problem():
@@ -36,11 +34,10 @@ def _affine_problem():
         fold_axes=("f",),
     )
 
-    def to_factor(ctx, inputs):
-        del ctx
+    def to_factor(inputs):
         return algebra.value(
-            acting=StructuredValue({"value": inputs["scale"]}),
-            payload=StructuredValue({"value": inputs["payload"]}),
+            acting=ScalarRecord(value=inputs["scale"]),
+            payload=ScalarRecord(value=inputs["payload"]),
         )
 
     return FoldOperator(spec, algebra, FoldMaps(to_factor)).lower()
@@ -57,24 +54,16 @@ def _attention_problem():
         fold_axes=("r",),
     )
 
-    def to_factor(ctx, inputs):
-        return StructuredValue(
-            {
-                "log_weight": ctx.contract(
-                    inputs["query"], inputs["key"], over=("dqk",)
-                ),
-                "value": inputs["value"],
-            }
+    def to_factor(inputs):
+        return LWSFactor(
+            log_weight=contract(inputs["query"], inputs["key"], over=("dqk",)),
+            value=inputs["value"],
         )
-
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
 
     return FoldOperator(
         spec,
         LogWeightedSum(("dv",)),
-        FoldMaps(to_factor, to_output),
+        FoldMaps(to_factor, lambda semantic: semantic.value),
     ).lower()
 
 
@@ -304,15 +293,11 @@ def test_cpu_source_fuses_named_axis_dot_reductions():
         fold_axes=("f",),
     )
 
-    def to_factor(ctx, inputs):
-        return StructuredValue(
-            {
-                "value": ctx.contract(
-                    ctx.cast(inputs["lhs"], "float32"),
-                    ctx.cast(inputs["rhs"], "float32"),
-                    over=("k",),
-                )
-            }
+    def to_factor(inputs):
+        return contract(
+            inputs["lhs"].cast("float32"),
+            inputs["rhs"].cast("float32"),
+            over=("k",),
         )
 
     problem = FoldOperator(spec, Add(), FoldMaps(to_factor)).lower()

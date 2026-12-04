@@ -9,7 +9,9 @@ from cutilereduce.core.measure import Measure
 from cutilereduce.experimental.planning.accounting import AxisDomain, ExecutionScope, ScheduleDomain, contribution_ownership
 from cutilereduce.experimental.planning.scheduled import CommitMode, build_backward_program, resolve_writes, schedule_backward_program
 from cutilereduce.experimental.backends.cpu.schedule import CpuTarget
-from cutilereduce.experimental import FoldMaps, FoldOperator, FoldSpec, LogWeightedSum, StructuredValue, TensorSpec
+from cutilereduce.experimental import FoldSpec, LogWeightedSum, TensorSpec, fold
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.ir import contract
 from cutilereduce.experimental.planning.analysis import PlanningProblem, ScheduleCandidate
 from cutilereduce.experimental.ir.facts import ValueFacts
 from cutilereduce.experimental.backends.cpu.tuning import cpu_analytical_target
@@ -19,15 +21,24 @@ SIZES = {"h": 4, "l": 12, "g": 3, "r": 10, "dqk": 8, "dv": 6}
 
 
 def attention():
-    spec = FoldSpec({"query": TensorSpec(("h", "l", "g", "dqk")),
-                     "key": TensorSpec(("h", "r", "dqk")),
-                     "value": TensorSpec(("h", "r", "dv"))},
-                    ("h", "l", "g"), ("r",))
-    def factor(ctx, x):
-        return StructuredValue({"log_weight": ctx.contract(x["query"], x["key"], over=("dqk",)),
-                                "value": x["value"]})
-    return FoldOperator(spec, LogWeightedSum(("dv",)),
-                        FoldMaps(factor, lambda ctx, x: StructuredValue({"value": x["value"]}))).lower()
+    spec = FoldSpec(
+        {
+            "query": TensorSpec(("h", "l", "g", "dqk")),
+            "key": TensorSpec(("h", "r", "dqk")),
+            "value": TensorSpec(("h", "r", "dv")),
+        },
+        ("h", "l", "g"),
+        ("r",),
+    )
+
+    @fold(spec=spec, algebra=LogWeightedSum(), read=lambda s: s.value)
+    def op(x):
+        return LWSFactor(
+            log_weight=contract(x["query"], x["key"], over=("dqk",)),
+            value=x["value"],
+        )
+
+    return op.lower()
 
 
 def domain(tiles, *, loop="r", partitions=1, scope=None):

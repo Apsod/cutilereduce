@@ -26,16 +26,16 @@ from cutilereduce.experimental.planning.templates import (
 )
 
 
-from cutilereduce.experimental.planning.bound import (
-    BoundLoopKind as CpuLoopKind,
-    BoundStorage as CpuStorage,
-    BoundIteration as CpuIteration,
-    BoundExpr as CpuExpr,
-    BoundLeaf as CpuLeaf,
-    BoundLoop as CpuLoop,
-    BoundBinding as CpuBinding,
-    BoundStage as CpuStage,
-    BoundPlan as CpuScheduledPlan,
+from ._loops import (
+    CpuBinding,
+    CpuExpr,
+    CpuIteration,
+    CpuLeaf,
+    CpuLoop,
+    CpuLoopKind,
+    CpuScheduledPlan,
+    CpuStage,
+    CpuStorage,
 )
 
 

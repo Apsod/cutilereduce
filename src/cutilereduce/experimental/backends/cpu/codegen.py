@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import itertools
 import math
 
@@ -11,7 +12,7 @@ from cutilereduce.experimental.backends.cpu.schedule import (
     CpuLoop,
     CpuScheduledPlan,
 )
-from cutilereduce.experimental.ir.core import TensorProgram
+from cutilereduce.experimental.ir.core import TensorProgram, TensorRegion
 from cutilereduce.experimental.compiler.operator import FoldProgram
 from cutilereduce.experimental.planning.templates import (
     FoldTopology,
@@ -23,35 +24,28 @@ from cutilereduce.experimental.planning.scheduled import (
     LocalLifetime,
     ScheduledBackwardProgram,
 )
-from cutilereduce.experimental.planning.ssa import liveness, scheduled_to_ssa
+from cutilereduce.experimental.planning.ssa import liveness, lower_backward_stage
 
 
 from .regions import _CPP_DTYPE, _attr, _cpp_name, _axes_literal, _align, _emit_region as _emit_region_raw
-
-
-from contextvars import ContextVar
-from functools import wraps
 from .realization import CpuRegionRealizations
 
-_realizations: ContextVar[CpuRegionRealizations | None] = ContextVar("cpu_region_realizations", default=None)
+
+@dataclass(frozen=True)
+class CpuEmitContext:
+    realizations: CpuRegionRealizations = field(default_factory=CpuRegionRealizations)
 
 
-def _emit_region(name, region, sizes, **kwargs):
-    realizations = _realizations.get()
-    if realizations is not None:
-        kwargs["implementation"] = realizations.realize(region)
+def _emit_region(
+    name: str,
+    region: TensorRegion,
+    sizes: dict[str, int],
+    *,
+    emit_context: CpuEmitContext,
+    **kwargs,
+) -> str:
+    kwargs["implementation"] = emit_context.realizations.realize(region)
     return _emit_region_raw(name, region, sizes, **kwargs)
-
-
-def _with_realizations(function):
-    @wraps(function)
-    def emit(*args, region_realizations=None, **kwargs):
-        token = _realizations.set(region_realizations or CpuRegionRealizations())
-        try:
-            return function(*args, **kwargs)
-        finally:
-            _realizations.reset(token)
-    return emit
 
 
 def _scheduled_local_sizes(
@@ -79,9 +73,10 @@ def _emit_scheduled_backward(
     sizes: dict[str, int],
     *,
     nested_names: dict[int, str],
+    emit_context: CpuEmitContext,
 ) -> tuple[list[str], str]:
     """Emit a program-local loop with tile-resident gradients and commits."""
-    if not liveness(scheduled_to_ssa(program)):
+    if not liveness(lower_backward_stage(program)):
         raise ValueError("scheduled backward must define SSA values")
     if problem.requires_prefix or program.threads_prefix:
         raise NotImplementedError(
@@ -117,6 +112,7 @@ def _emit_scheduled_backward(
             name,
             region,
             shape,
+            emit_context=emit_context,
             nested_names=nested_names,
         )
         for name, shape in zip(variant_names, local_sizes, strict=True)
@@ -269,6 +265,7 @@ def _emit_scheduled_forward_tile(
     extents: tuple[int, ...],
     *,
     nested_names: dict[int, str],
+    emit_context: CpuEmitContext,
     function_name: str,
     name_suffix: str,
     map_fold_name: str,
@@ -294,6 +291,7 @@ def _emit_scheduled_forward_tile(
                 name,
                 problem.map_fold,
                 local_sizes,
+                emit_context=emit_context,
                 nested_names=nested_names,
             )
         )
@@ -306,7 +304,11 @@ def _emit_scheduled_forward_tile(
         accumulate_names[extent] = name
         variants.append(
             _emit_region(
-                name, problem.map_fold_combine, local_sizes, nested_names=nested_names
+                name,
+                problem.map_fold_combine,
+                local_sizes,
+                emit_context=emit_context,
+                nested_names=nested_names,
             )
         )
 
@@ -692,6 +694,7 @@ def _emit_scheduled_forward(
     extents: tuple[int, ...],
     *,
     nested_names: dict[int, str],
+    emit_context: CpuEmitContext,
 ) -> tuple[list[str], str]:
     """Tile all forward batch axes and emit one native owner-program grid."""
     owner_axes = problem.spec.batch_axes
@@ -726,6 +729,7 @@ def _emit_scheduled_forward(
                 names[key],
                 region,
                 local_sizes,
+                emit_context=emit_context,
                 nested_names=nested_names,
             )
             for key, region in (
@@ -741,6 +745,7 @@ def _emit_scheduled_forward(
             local_sizes,
             extents,
             nested_names=nested_names,
+            emit_context=emit_context,
             function_name=names["driver"],
             name_suffix=suffix,
             map_fold_name=names["map"],
@@ -890,7 +895,51 @@ def _emit_scheduled_forward(
     return functions, "\n".join(lines)
 
 
-@_with_realizations
+def emit_cpp_embed_source(
+    region: TensorRegion,
+    sizes: dict[str, int],
+    *,
+    function_name: str = "stage_embed",
+    emit_context: CpuEmitContext | None = None,
+) -> str:
+    """Emit a standalone C++ source string for one backward embed region."""
+    context = emit_context or CpuEmitContext()
+    nested: dict[int, str] = {}
+    helpers: list[str] = []
+
+    def visit(current: TensorRegion) -> None:
+        for node in current.nodes:
+            program = _attr(node, "combine_region")
+            if isinstance(program, TensorProgram) and id(program) not in nested:
+                child = program_to_region(program)
+                visit(child)
+                name = f"stage_combine_{len(nested)}"
+                nested[id(program)] = name
+                helpers.append(
+                    _emit_region(
+                        name,
+                        child,
+                        sizes,
+                        emit_context=context,
+                        nested_names=nested,
+                    )
+                )
+
+    visit(region)
+    return "\n\n".join(
+        (
+            *helpers,
+            _emit_region(
+                function_name,
+                region,
+                sizes,
+                emit_context=context,
+                nested_names=nested,
+            ),
+        )
+    )
+
+
 def emit_cpp_source(
     problem: FoldProgram,
     sizes: dict[str, int],
@@ -899,8 +948,15 @@ def emit_cpp_source(
     scheduled_backward: ScheduledBackwardProgram | None = None,
     scheduled_forward: CpuScheduledPlan | None = None,
     forward_extents: tuple[int, ...] = (),
+    emit_context: CpuEmitContext | None = None,
+    region_realizations: CpuRegionRealizations | None = None,
 ) -> str:
     """Emit one extension containing the independently callable plan regions."""
+    context = emit_context or (
+        CpuEmitContext(region_realizations)
+        if region_realizations is not None
+        else CpuEmitContext()
+    )
     regions = {
         "map_fold": problem.map_fold,
         "project_output": problem.project_output,
@@ -934,6 +990,7 @@ def emit_cpp_source(
             nested_names[id(program)],
             program_to_region(program),
             sizes,
+            emit_context=context,
             nested_names=nested_names,
         )
         for program in nested_programs
@@ -944,6 +1001,7 @@ def emit_cpp_source(
                 name,
                 region,
                 sizes,
+                emit_context=context,
                 nested_names=nested_names,
             )
             for name, region in regions.items()
@@ -957,6 +1015,7 @@ def emit_cpp_source(
             sizes,
             forward_extents,
             nested_names=nested_names,
+            emit_context=context,
         )
         scheduled_functions.extend((*variants, kernel))
     if scheduled_backward is not None:
@@ -965,6 +1024,7 @@ def emit_cpp_source(
             scheduled_backward,
             sizes,
             nested_names=nested_names,
+            emit_context=context,
         )
         scheduled_functions.extend((*variants, kernel))
     functions = "\n\n".join(
@@ -1031,4 +1091,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
 """
 
 
-__all__ = ["emit_cpp_source"]
+__all__ = ["CpuEmitContext", "emit_cpp_embed_source", "emit_cpp_source"]

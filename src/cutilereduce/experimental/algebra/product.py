@@ -14,7 +14,7 @@ from .base import (
     PartialSemigroup,
     ScanResult,
 )
-from ..ir import TensorBuilder, TensorValue
+from ..ir import TensorValue, current_builder
 
 
 class ProductSemigroup(PartialSemigroup[CompositeValue]):
@@ -29,14 +29,12 @@ class ProductSemigroup(PartialSemigroup[CompositeValue]):
             {name: monoid.structure for name, monoid in self.components.items()}
         )
 
-    def combine(
-        self, ctx: TensorBuilder, left: CompositeValue, right: CompositeValue
-    ) -> CompositeValue:
+    def combine(self, left: CompositeValue, right: CompositeValue) -> CompositeValue:
         self.validate(left, label="left product value")
         self.validate(right, label="right product value")
         return CompositeValue(
             {
-                name: monoid.combine(ctx, left[name], right[name])
+                name: monoid.combine(left[name], right[name])
                 for name, monoid in self.components.items()
             }
         )
@@ -47,43 +45,22 @@ class ProductMonoid(ProductSemigroup, Monoid[CompositeValue]):
         self.monoids = dict(components)
         super().__init__(components)
 
-    def identity(self, ctx: TensorBuilder) -> CompositeValue:
+    def identity(self) -> CompositeValue:
         return CompositeValue(
-            {
-                name: monoid.identity(ctx)
-                for name, monoid in self.monoids.items()
-            }
+            {name: monoid.identity() for name, monoid in self.monoids.items()}
         )
 
     def lower_fold(
         self,
-        ctx: TensorBuilder,
         values: CompositeValue,
         *,
         fold_axes: tuple[str, ...],
+        domain_valid: TensorValue | None = None,
     ) -> CompositeValue:
         self.validate(values, label="product values")
         from .lowering import lower_fold
 
-        return CompositeValue(
-            {
-                name: lower_fold(
-                    ctx, monoid, values[name], fold_axes=fold_axes
-                )
-                for name, monoid in self.monoids.items()
-            }
-        )
-
-    def lower_fold_domain(
-        self,
-        ctx: TensorBuilder,
-        values: CompositeValue,
-        *,
-        fold_axes: tuple[str, ...],
-        domain_valid: TensorValue,
-    ) -> CompositeValue:
-        from .lowering import lower_fold
-
+        ctx = current_builder()
         return CompositeValue(
             {
                 name: lower_fold(
@@ -97,17 +74,17 @@ class ProductMonoid(ProductSemigroup, Monoid[CompositeValue]):
             }
         )
 
-    def lower_fold_accumulate_domain(
+    def lower_fold_accumulate(
         self,
-        ctx: TensorBuilder,
         initial: CompositeValue,
         values: CompositeValue,
         *,
         fold_axes: tuple[str, ...],
-        domain_valid: TensorValue,
+        domain_valid: TensorValue | None = None,
     ) -> CompositeValue:
         from .lowering import lower_fold_accumulate
 
+        ctx = current_builder()
         return CompositeValue(
             {
                 name: lower_fold_accumulate(
@@ -124,7 +101,6 @@ class ProductMonoid(ProductSemigroup, Monoid[CompositeValue]):
 
     def lower_scan(
         self,
-        ctx: TensorBuilder,
         values: CompositeValue,
         *,
         scan_axis: str,
@@ -132,6 +108,7 @@ class ProductMonoid(ProductSemigroup, Monoid[CompositeValue]):
     ) -> ScanResult[CompositeValue]:
         from .lowering import lower_scan
 
+        ctx = current_builder()
         scans = {
             name: lower_scan(
                 ctx,
@@ -182,51 +159,43 @@ class ProductAlgebra(
             }
         )
 
-    def value(self, **components) -> CompositeValue:
+    def value(self, **components: Any) -> CompositeValue:
         value = CompositeValue(components)
         self.semantic.validate(value, label="semantic product")
         return value
 
-    def to_execution(
-        self, ctx: TensorBuilder, semantic: CompositeValue
-    ) -> CompositeValue:
+    def to_execution(self, semantic: CompositeValue) -> CompositeValue:
         self.semantic.validate(semantic, label="semantic product")
         return CompositeValue(
             {
-                name: algebra.to_execution(ctx, semantic[name])
+                name: algebra.to_execution(semantic[name])
                 for name, algebra in self.components.items()
             }
         )
 
-    def to_semantic(
-        self, ctx: TensorBuilder, execution: CompositeValue
-    ) -> CompositeValue:
+    def to_semantic(self, execution: CompositeValue) -> CompositeValue:
         self.execution.validate(execution, label="execution product")
         return CompositeValue(
             {
-                name: algebra.to_semantic(ctx, execution[name])
+                name: algebra.to_semantic(execution[name])
                 for name, algebra in self.components.items()
             }
         )
 
     def embed(
         self,
-        ctx: TensorBuilder,
         execution: CompositeValue,
         semantic_cotangent: CompositeValue,
     ) -> CompositeValue:
         return CompositeValue(
             {
-                name: algebra.embed(
-                    ctx, execution[name], semantic_cotangent[name]
-                )
+                name: algebra.embed(execution[name], semantic_cotangent[name])
                 for name, algebra in self.components.items()
             }
         )
 
     def finalize(
         self,
-        ctx: TensorBuilder,
         factor: CompositeValue,
         accumulator: CompositeValue,
         *,
@@ -235,7 +204,6 @@ class ProductAlgebra(
         return CompositeValue(
             {
                 name: algebra.finalize(
-                    ctx,
                     factor[name],
                     accumulator[name],
                     prefix=None if prefix is None else prefix[name],

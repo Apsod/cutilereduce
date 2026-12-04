@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import math
+from typing import Any
 
 from .base import (
     FinalizeContext,
@@ -12,11 +13,45 @@ from .base import (
     StructuredValue,
     TensorField,
     TensorStructure,
+    record,
 )
-from ..ir import ContractionPrecision, TensorBuilder, TensorValue
+from ..ir import (
+    TensorValue,
+    constant,
+    contract,
+    contract_accumulate,
+    exp,
+    exp2,
+    full,
+    log,
+    log2,
+    reduce_max,
+    reduce_sum,
+    where,
+)
 
 
-class LogWeightedMonoid(Monoid[StructuredValue]):
+@record
+class LWSFactor(StructuredValue):
+    log_weight: TensorValue
+    value: TensorValue
+
+
+@record
+class LWSExecutionState(StructuredValue):
+    maximum: TensorValue
+    normalizer: TensorValue
+    numerator: TensorValue
+
+
+@record
+class LWSAccumulator(StructuredValue):
+    log_weight: TensorValue
+    scalar: TensorValue
+    value: TensorValue
+
+
+class LogWeightedMonoid(Monoid[Any]):
     """LWS over an arbitrary flat record of payload tensor fields."""
 
     commutative = True
@@ -25,105 +60,103 @@ class LogWeightedMonoid(Monoid[StructuredValue]):
         self,
         payload_fields: Mapping[str, TensorField],
         dtype: str = "float32",
+        *,
+        record_type: type[Any] | None = None,
     ):
         if "log_weight" in payload_fields:
             raise ValueError("LWS payload cannot contain a 'log_weight' field")
         self.dtype = dtype
         self.payload_fields = dict(payload_fields)
         self.structure = TensorStructure(
-            {"log_weight": TensorField(dtype=dtype), **self.payload_fields}
+            {"log_weight": TensorField(dtype=dtype), **self.payload_fields},
+            record_type=record_type,
         )
 
-    def identity(self, ctx: TensorBuilder) -> StructuredValue:
-        return StructuredValue(
+    def identity(self) -> Any:
+        return self.structure.construct(
             {
-                "log_weight": ctx.constant(float("-inf"), self.dtype),
+                "log_weight": constant(float("-inf"), self.dtype),
                 **{
-                    name: ctx.full(field.inner_axes, 0.0, field.dtype)
+                    name: field.zeros()
                     for name, field in self.payload_fields.items()
                 },
             }
         )
 
-    def combine(
-        self,
-        ctx: TensorBuilder,
-        left: StructuredValue,
-        right: StructuredValue,
-    ) -> StructuredValue:
+    def combine(self, left: StructuredValue, right: StructuredValue) -> Any:
         self.validate(left, label="left LWS value")
         self.validate(right, label="right LWS value")
-        left_is_high = ctx.compare("greater", left["log_weight"], right["log_weight"])
-        maximum = ctx.where(left_is_high, left["log_weight"], right["log_weight"])
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        left_weight = ctx.where(
+        left_is_high = left.log_weight > right.log_weight
+        maximum = where(left_is_high, left.log_weight, right.log_weight)
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        left_weight = where(
             nonempty,
-            ctx.exp(left["log_weight"] - safe_maximum),
-            ctx.constant(0.0, self.dtype),
+            exp(left.log_weight - safe_maximum),
+            constant(0.0, self.dtype),
         )
-        right_weight = ctx.where(
+        right_weight = where(
             nonempty,
-            ctx.exp(right["log_weight"] - safe_maximum),
-            ctx.constant(0.0, self.dtype),
+            exp(right.log_weight - safe_maximum),
+            constant(0.0, self.dtype),
         )
         normalizer = left_weight + right_weight
-        safe_normalizer = ctx.where(nonempty, normalizer, ctx.constant(1.0, self.dtype))
-        log_weight = ctx.where(
+        safe_normalizer = where(nonempty, normalizer, constant(1.0, self.dtype))
+        log_weight = where(
             nonempty,
-            maximum + ctx.log(safe_normalizer),
-            ctx.constant(float("-inf"), self.dtype),
+            maximum + log(safe_normalizer),
+            constant(float("-inf"), self.dtype),
         )
         fields: dict[str, TensorValue] = {"log_weight": log_weight}
         for name in self.payload_fields:
             payload = (
                 left_weight * left[name] + right_weight * right[name]
             ) / safe_normalizer
-            fields[name] = ctx.where(
+            fields[name] = where(
                 nonempty,
                 payload,
-                ctx.full(payload.axes, 0.0, payload.dtype),
+                full(payload.axes, 0.0, payload.dtype),
             )
-        return StructuredValue(fields)
+        return self.structure.construct(fields)
 
     def lower_fold(
         self,
-        ctx: TensorBuilder,
         values: StructuredValue,
         *,
         fold_axes: tuple[str, ...],
-    ) -> StructuredValue:
+        domain_valid: TensorValue | None = None,
+    ) -> Any:
+        if domain_valid is not None:
+            return None
         self.validate(values, label="LWS values")
-        maximum = ctx.reduce("max", values["log_weight"], fold_axes)
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        weights = ctx.where(
+        maximum = reduce_max(values.log_weight, fold_axes)
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        weights = where(
             nonempty,
-            ctx.exp(values["log_weight"] - safe_maximum),
-            ctx.full(values["log_weight"].axes, 0.0, self.dtype),
+            exp(values.log_weight - safe_maximum),
+            full(values.log_weight.axes, 0.0, self.dtype),
         )
-        normalizer = ctx.reduce("sum", weights, fold_axes)
-        safe_normalizer = ctx.where(nonempty, normalizer, ctx.constant(1.0, self.dtype))
+        normalizer = reduce_sum(weights, fold_axes)
+        safe_normalizer = where(nonempty, normalizer, constant(1.0, self.dtype))
         fields: dict[str, TensorValue] = {
-            "log_weight": ctx.where(
+            "log_weight": where(
                 nonempty,
-                maximum + ctx.log(safe_normalizer),
-                ctx.constant(float("-inf"), self.dtype),
+                maximum + log(safe_normalizer),
+                constant(float("-inf"), self.dtype),
             )
         }
         for name in self.payload_fields:
-            payload = (
-                ctx.contract(weights, values[name], over=fold_axes) / safe_normalizer
-            )
-            fields[name] = ctx.where(
+            payload = contract(weights, values[name], over=fold_axes) / safe_normalizer
+            fields[name] = where(
                 nonempty,
                 payload,
-                ctx.full(payload.axes, 0.0, payload.dtype),
+                full(payload.axes, 0.0, payload.dtype),
             )
-        return StructuredValue(fields)
+        return self.structure.construct(fields)
 
 
-class LWSExecutionMonoid(Monoid[StructuredValue]):
+class LWSExecutionMonoid(Monoid[LWSExecutionState]):
     """Stable execution carrier for an LWS with one tensor payload."""
 
     commutative = True
@@ -133,10 +166,8 @@ class LWSExecutionMonoid(Monoid[StructuredValue]):
         self,
         value_axes: tuple[str, ...],
         dtype: str = "float32",
-        contraction_precision: ContractionPrecision | None = None,
     ):
         self.dtype = dtype
-        self.contraction_precision = contraction_precision
         scalar = TensorField(dtype=dtype)
         self.value_field = TensorField(value_axes, dtype)
         self.structure = TensorStructure(
@@ -144,341 +175,262 @@ class LWSExecutionMonoid(Monoid[StructuredValue]):
                 "maximum": scalar,
                 "normalizer": scalar,
                 "numerator": self.value_field,
-            }
+            },
+            record_type=LWSExecutionState,
         )
 
-    @staticmethod
-    def _exp(ctx: TensorBuilder, value: TensorValue) -> TensorValue:
-        """Evaluate a difference in the execution carrier's log₂ coordinates."""
-        return ctx.exp2(value)
-
-    def identity(self, ctx: TensorBuilder) -> StructuredValue:
-        return StructuredValue(
-            {
-                "maximum": ctx.constant(float("-inf")),
-                "normalizer": ctx.constant(0.0),
-                "numerator": ctx.full(
-                    self.value_field.inner_axes, 0.0, self.value_field.dtype
-                ),
-            }
+    def identity(self) -> LWSExecutionState:
+        return LWSExecutionState(
+            maximum=constant(float("-inf"), self.dtype),
+            normalizer=constant(0.0, self.dtype),
+            numerator=self.value_field.zeros(),
         )
 
     def combine(
-        self,
-        ctx: TensorBuilder,
-        left: StructuredValue,
-        right: StructuredValue,
-    ) -> StructuredValue:
+        self, left: LWSExecutionState, right: LWSExecutionState
+    ) -> LWSExecutionState:
         self.validate(left, label="left LWS execution carrier")
         self.validate(right, label="right LWS execution carrier")
-        left_is_high = ctx.compare("greater", left["maximum"], right["maximum"])
-        maximum = ctx.where(left_is_high, left["maximum"], right["maximum"])
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        left_scale = ctx.where(
-            nonempty,
-            self._exp(ctx, left["maximum"] - safe_maximum),
-            ctx.constant(0.0, self.dtype),
+        left_is_high = left.maximum > right.maximum
+        maximum = where(left_is_high, left.maximum, right.maximum)
+        valid = maximum > float("-inf")
+        lo_scale = where(
+                valid, 
+                exp2(-abs(left.maximum - right.maximum)),
+                constant(0.0, self.dtype)
+                )
+        hi_scale = where(
+                valid, constant(1.0, self.dtype), constant(0.0, self.dtype)
         )
-        right_scale = ctx.where(
-            nonempty,
-            self._exp(ctx, right["maximum"] - safe_maximum),
-            ctx.constant(0.0, self.dtype),
-        )
-        return StructuredValue(
-            {
-                "maximum": maximum,
-                "normalizer": left_scale * left["normalizer"]
-                + right_scale * right["normalizer"],
-                "numerator": left_scale * left["numerator"]
-                + right_scale * right["numerator"],
-            }
+
+        normalizer = (
+                where(left_is_high, left.normalizer, right.normalizer) * hi_scale
+                + 
+                where(left_is_high, right.normalizer, left.normalizer) * lo_scale
+                )
+
+        numerator = (
+                where(left_is_high, left.numerator, right.numerator) * hi_scale
+                + 
+                where(left_is_high, right.numerator, left.numerator) * lo_scale
+                )
+
+        return LWSExecutionState(
+            maximum=maximum,
+            normalizer=normalizer,
+            numerator=numerator,
         )
 
     def lower_fold(
         self,
-        ctx: TensorBuilder,
-        values: StructuredValue,
+        values: LWSExecutionState,
         *,
         fold_axes: tuple[str, ...],
-    ) -> StructuredValue:
+        domain_valid: TensorValue | None = None,
+    ) -> LWSExecutionState:
+        """Fold an LWS execution tile without broadcasting validity over payload axes."""
         self.validate(values, label="LWS execution carriers")
-        maximum = ctx.reduce("max", values["maximum"], fold_axes)
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        scales = ctx.where(
-            nonempty,
-            self._exp(ctx, values["maximum"] - safe_maximum),
-            ctx.full(values["maximum"].axes, 0.0, self.dtype),
+        tile_max_source = (
+            where(
+                domain_valid,
+                values.maximum,
+                full(values.maximum.axes, float("-inf"), self.dtype),
+            )
+            if domain_valid is not None
+            else values.maximum
         )
-        normalizer = ctx.reduce("sum", scales * values["normalizer"], fold_axes)
-        numerator = ctx.contract(
-            scales,
-            values["numerator"],
-            over=fold_axes,
-            precision=self.contraction_precision,
+        maximum = reduce_max(tile_max_source, fold_axes)
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        scale_valid = (
+            where(nonempty, domain_valid, full(domain_valid.axes, False, "bool"))
+            if domain_valid is not None
+            else nonempty
         )
-        return StructuredValue(
-            {
-                "maximum": maximum,
-                "normalizer": normalizer,
-                "numerator": numerator,
-            }
+        scales = where(
+            scale_valid,
+            exp2(values.maximum - safe_maximum),
+            full(values.maximum.axes, 0.0, self.dtype),
         )
-
-    def lower_fold_domain(
-        self,
-        ctx: TensorBuilder,
-        values: StructuredValue,
-        *,
-        fold_axes: tuple[str, ...],
-        domain_valid: TensorValue,
-    ) -> StructuredValue:
-        """Fold a padded tile without broadcasting validity over payload axes."""
-        self.validate(values, label="LWS execution carriers")
-        masked_maximum = ctx.where(
-            domain_valid,
-            values["maximum"],
-            ctx.full(values["maximum"].axes, float("-inf"), self.dtype),
-        )
-        maximum = ctx.reduce("max", masked_maximum, fold_axes)
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        valid_nonempty = ctx.where(
-            nonempty,
-            domain_valid,
-            ctx.full(domain_valid.axes, False, "bool"),
-        )
-        scales = ctx.where(
-            valid_nonempty,
-            self._exp(ctx, values["maximum"] - safe_maximum),
-            ctx.full(values["maximum"].axes, 0.0, self.dtype),
-        )
-        normalizer = ctx.reduce("sum", scales * values["normalizer"], fold_axes)
-        numerator = ctx.contract(
-            scales,
-            values["numerator"],
-            over=fold_axes,
-            precision=self.contraction_precision,
-        )
-        return StructuredValue(
-            {"maximum": maximum, "normalizer": normalizer, "numerator": numerator}
+        normalizer = reduce_sum(scales * values.normalizer, fold_axes)
+        numerator = contract(scales, values.numerator, over=fold_axes)
+        return LWSExecutionState(
+            maximum=maximum,
+            normalizer=normalizer,
+            numerator=numerator,
         )
 
     def lower_fold_accumulate(
         self,
-        ctx: TensorBuilder,
-        initial: StructuredValue,
-        values: StructuredValue,
+        initial: LWSExecutionState,
+        values: LWSExecutionState,
         *,
         fold_axes: tuple[str, ...],
-    ) -> StructuredValue:
+        domain_valid: TensorValue | None = None,
+    ) -> LWSExecutionState:
         """Update the stable carrier, accumulating the numerator in its contraction."""
         self.validate(initial, label="initial LWS execution carrier")
         self.validate(values, label="LWS execution tile")
-        tile_maximum = ctx.reduce("max", values["maximum"], fold_axes)
-        maximum = ctx.where(
-            ctx.compare("greater", initial["maximum"], tile_maximum),
-            initial["maximum"],
+        tile_max_source = (
+            where(
+                domain_valid,
+                values.maximum,
+                full(values.maximum.axes, float("-inf"), self.dtype),
+            )
+            if domain_valid is not None
+            else values.maximum
+        )
+        tile_maximum = reduce_max(tile_max_source, fold_axes)
+        maximum = where(
+            initial.maximum > tile_maximum,
+            initial.maximum,
             tile_maximum,
         )
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        initial_scale = ctx.where(
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        initial_scale = where(
             nonempty,
-            self._exp(ctx, initial["maximum"] - safe_maximum),
-            ctx.constant(0.0, self.dtype),
+            exp2(initial.maximum - safe_maximum),
+            constant(0.0, self.dtype),
         )
-        tile_scales = ctx.where(
-            nonempty,
-            self._exp(ctx, values["maximum"] - safe_maximum),
-            ctx.full(values["maximum"].axes, 0.0, self.dtype),
+        scale_valid = (
+            where(nonempty, domain_valid, full(domain_valid.axes, False, "bool"))
+            if domain_valid is not None
+            else nonempty
         )
-        normalizer = initial_scale * initial["normalizer"] + ctx.reduce(
-            "sum", tile_scales * values["normalizer"], fold_axes
+        tile_scales = where(
+            scale_valid,
+            exp2(values.maximum - safe_maximum),
+            full(values.maximum.axes, 0.0, self.dtype),
         )
-        numerator = ctx.contract_accumulate(
-            initial_scale * initial["numerator"],
+        normalizer = initial_scale * initial.normalizer + reduce_sum(
+            tile_scales * values.normalizer, fold_axes
+        )
+        numerator = contract_accumulate(
+            initial_scale * initial.numerator,
             tile_scales,
-            values["numerator"],
+            values.numerator,
             over=fold_axes,
-            precision=self.contraction_precision,
         )
-        return StructuredValue(
-            {"maximum": maximum, "normalizer": normalizer, "numerator": numerator}
-        )
-
-    def lower_fold_accumulate_domain(
-        self,
-        ctx: TensorBuilder,
-        initial: StructuredValue,
-        values: StructuredValue,
-        *,
-        fold_axes: tuple[str, ...],
-        domain_valid: TensorValue,
-    ) -> StructuredValue:
-        """Accumulate valid padded LWS factors directly into an existing carrier."""
-        self.validate(initial, label="initial LWS execution carrier")
-        self.validate(values, label="LWS execution tile")
-        masked_maximum = ctx.where(
-            domain_valid,
-            values["maximum"],
-            ctx.full(values["maximum"].axes, float("-inf"), self.dtype),
-        )
-        tile_maximum = ctx.reduce("max", masked_maximum, fold_axes)
-        maximum = ctx.where(
-            ctx.compare("greater", initial["maximum"], tile_maximum),
-            initial["maximum"],
-            tile_maximum,
-        )
-        nonempty = ctx.compare("not_equal", maximum, float("-inf"))
-        safe_maximum = ctx.where(nonempty, maximum, ctx.constant(0.0, self.dtype))
-        initial_scale = ctx.where(
-            nonempty,
-            self._exp(ctx, initial["maximum"] - safe_maximum),
-            ctx.constant(0.0, self.dtype),
-        )
-        valid_nonempty = ctx.where(
-            nonempty,
-            domain_valid,
-            ctx.full(domain_valid.axes, False, "bool"),
-        )
-        tile_scales = ctx.where(
-            valid_nonempty,
-            self._exp(ctx, values["maximum"] - safe_maximum),
-            ctx.full(values["maximum"].axes, 0.0, self.dtype),
-        )
-        normalizer = initial_scale * initial["normalizer"] + ctx.reduce(
-            "sum", tile_scales * values["normalizer"], fold_axes
-        )
-        numerator = ctx.contract_accumulate(
-            initial_scale * initial["numerator"],
-            tile_scales,
-            values["numerator"],
-            over=fold_axes,
-            precision=self.contraction_precision,
-        )
-        return StructuredValue(
-            {"maximum": maximum, "normalizer": normalizer, "numerator": numerator}
+        return LWSExecutionState(
+            maximum=maximum, normalizer=normalizer, numerator=numerator
         )
 
 
-class LogWeightedSum(FoldAlgebra[StructuredValue, StructuredValue, StructuredValue]):
+class LogWeightedSum(
+    FoldAlgebra[LWSFactor, LWSExecutionState, LWSAccumulator]
+):
     """Stable log-weighted summation over one tensor payload."""
 
     finalize_context = FinalizeContext.NONE
 
     def __init__(
         self,
-        value_axes: tuple[str, ...],
+        value_axes: tuple[str, ...] | None = None,
         dtype: str = "float32",
-        contraction_precision: ContractionPrecision | None = None,
     ):
+        self.dtype = dtype
+        self.has_unbound_axes = value_axes is None
+        resolved_axes = () if value_axes is None else value_axes
         scalar = TensorField(dtype=dtype)
-        value = TensorField(value_axes, dtype)
-        self.semantic = LogWeightedMonoid({"value": value}, dtype)
-        self.execution = LWSExecutionMonoid(
-            value_axes, dtype, contraction_precision=contraction_precision
+        value = TensorField(resolved_axes, dtype)
+        self.semantic = LogWeightedMonoid(
+            {"value": value}, dtype, record_type=LWSFactor
         )
-        self.accumulator = LogWeightedMonoid({"scalar": scalar, "value": value}, dtype)
-        self.value_axes = value_axes
+        self.execution = LWSExecutionMonoid(resolved_axes, dtype)
+        self.accumulator = LogWeightedMonoid(
+            {"scalar": scalar, "value": value}, dtype, record_type=LWSAccumulator
+        )
+        self.value_axes = resolved_axes
 
-    def to_execution(
-        self, ctx: TensorBuilder, semantic: StructuredValue
-    ) -> StructuredValue:
+    def bind_axes(self, inner_axes: tuple[str, ...]) -> LogWeightedSum:
+        if not self.has_unbound_axes:
+            return self
+        return LogWeightedSum(inner_axes, dtype=self.dtype)
+
+    def to_execution(self, semantic: LWSFactor) -> LWSExecutionState:
         self.semantic.validate(semantic, label="LWS semantic factor")
-        log_weight = semantic["log_weight"]
-        return StructuredValue(
-            {
-                "maximum": log_weight * math.log2(math.e),
-                "normalizer": ctx.full(log_weight.axes, 1.0, log_weight.dtype),
-                "numerator": semantic["value"],
-            }
+        log_weight = semantic.log_weight
+        return LWSExecutionState(
+            maximum=log_weight * math.log2(math.e),
+            normalizer=full(log_weight.axes, 1.0, log_weight.dtype),
+            numerator=semantic.value,
         )
 
-    def to_semantic(
-        self, ctx: TensorBuilder, execution: StructuredValue
-    ) -> StructuredValue:
+    def to_semantic(self, execution: LWSExecutionState) -> LWSFactor:
         self.execution.validate(execution, label="LWS execution carrier")
-        return StructuredValue(
-            {
-                "log_weight": math.log(2.0)
-                * (
-                    execution["maximum"]
-                    + ctx.log2(
-                        ctx.where(
-                            ctx.compare("greater", execution["normalizer"], 0.0),
-                            execution["normalizer"],
-                            ctx.constant(1.0, execution["normalizer"].dtype),
-                        )
+        return LWSFactor(
+            log_weight=math.log(2.0)
+            * (
+                execution.maximum
+                + log2(
+                    where(
+                        execution.normalizer > 0.0,
+                        execution.normalizer,
+                        constant(1.0, execution.normalizer.dtype),
                     )
+                )
+            ),
+            value=where(
+                execution.normalizer > 0.0,
+                execution.numerator
+                / where(
+                    execution.normalizer > 0.0,
+                    execution.normalizer,
+                    constant(1.0, execution.normalizer.dtype),
                 ),
-                "value": ctx.where(
-                    ctx.compare("greater", execution["normalizer"], 0.0),
-                    execution["numerator"]
-                    / ctx.where(
-                        ctx.compare("greater", execution["normalizer"], 0.0),
-                        execution["normalizer"],
-                        ctx.constant(1.0, execution["normalizer"].dtype),
-                    ),
-                    ctx.full(
-                        execution["numerator"].axes, 0.0, execution["numerator"].dtype
-                    ),
-                ),
-            }
+                full(execution.numerator.axes, 0.0, execution.numerator.dtype),
+            ),
         )
 
     def embed(
         self,
-        ctx: TensorBuilder,
-        execution: StructuredValue,
-        semantic_cotangent: StructuredValue,
-    ) -> StructuredValue:
-        result = self.to_semantic(ctx, execution)
+        execution: LWSExecutionState,
+        semantic_cotangent: LWSFactor,
+    ) -> LWSAccumulator:
+        result = self.to_semantic(execution)
         self.semantic.validate(semantic_cotangent, label="LWS semantic cotangent")
-        return StructuredValue(
-            {
-                "log_weight": -result["log_weight"],
-                "scalar": semantic_cotangent["log_weight"]
-                - ctx.contract(
-                    semantic_cotangent["value"],
-                    result["value"],
-                    over=self.value_axes,
-                ),
-                "value": semantic_cotangent["value"],
-            }
+        return LWSAccumulator(
+            log_weight=-result.log_weight,
+            scalar=semantic_cotangent.log_weight
+            - contract(
+                semantic_cotangent.value,
+                result.value,
+                over=self.value_axes,
+            ),
+            value=semantic_cotangent.value,
         )
 
     def finalize(
         self,
-        ctx: TensorBuilder,
-        factor: StructuredValue,
-        accumulator: StructuredValue,
+        factor: LWSFactor,
+        accumulator: LWSAccumulator,
         *,
-        prefix: StructuredValue | None = None,
-    ) -> StructuredValue:
+        prefix: LWSExecutionState | None = None,
+    ) -> LWSFactor:
         del prefix
         self.semantic.validate(factor, label="LWS local factor")
         self.accumulator.validate(accumulator, label="LWS accumulator")
-        scale = ctx.exp(factor["log_weight"] + accumulator["log_weight"])
-        return StructuredValue(
-            {
-                "log_weight": scale
-                * (
-                    accumulator["scalar"]
-                    + ctx.contract(
-                        accumulator["value"],
-                        factor["value"],
-                        over=self.value_axes,
-                    )
-                ),
-                "value": scale * accumulator["value"],
-            }
+        scale = exp(factor.log_weight + accumulator.log_weight)
+        return LWSFactor(
+            log_weight=scale
+            * (
+                accumulator.scalar
+                + contract(
+                    accumulator.value,
+                    factor.value,
+                    over=self.value_axes,
+                )
+            ),
+            value=scale * accumulator.value,
         )
 
 
 __all__ = [
+    "LWSAccumulator",
     "LWSExecutionMonoid",
+    "LWSExecutionState",
+    "LWSFactor",
     "LogWeightedMonoid",
     "LogWeightedSum",
 ]

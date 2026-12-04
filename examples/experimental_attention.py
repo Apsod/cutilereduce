@@ -15,7 +15,16 @@ from pathlib import Path
 import cuda.tile as ct
 import torch
 
-from cutilereduce.experimental import ContractionPrecision, FoldMaps, FoldOperator, FoldSpec, LogWeightedSum, StructuredValue, TensorSpec
+from cutilereduce.experimental import (
+    FoldOperator,
+    FoldSpec,
+    LogWeightedSum,
+    PrecisionPolicy,
+    TensorSpec,
+    fold,
+)
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.ir import contract
 from cutilereduce.experimental.planning.templates import build_schedule_space
 from cutilereduce.experimental.backends.cutile.codegen import emit_cutile_source
 from cutilereduce.experimental.backends.cutile.schedule import specialize_cutile_schedule
@@ -40,37 +49,32 @@ def operator() -> FoldOperator:
         },
         batch_axes=("h", "l", "g"),
         fold_axes=("r",),
+        inner_axes=("dqk", "dv"),
+    )
+    precision = PrecisionPolicy(
+        matmul_operand_dtype="bfloat16",
+        matmul_accumulator_dtype="float32",
+        allow_matmul_rounding=True,
     )
 
-    def to_factor(ctx, inputs):
-        return StructuredValue(
-            {
-                "log_weight": ctx.contract(
-                    inputs["query"],
-                    inputs["key"],
-                    over=("dqk",),
-                    dtype="float32",
-                ),
-                # The semantic value is FP32. The execution contraction below
-                # explicitly authorizes its physical BF16 realization.
-                "value": ctx.cast(inputs["value"], "float32"),
-            }
+    @fold(
+        spec=spec,
+        algebra=LogWeightedSum(dtype="float32"),
+        read=lambda semantic: semantic.value,
+        precision=precision,
+    )
+    def attention(inputs):
+        return LWSFactor(
+            log_weight=contract(
+                inputs["query"],
+                inputs["key"],
+                over=("dqk",),
+                dtype="float32",
+            ),
+            value=inputs["value"].cast("float32"),
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
-
-    precision = ContractionPrecision(
-        operand_dtype="bfloat16",
-        accumulator_dtype="float32",
-        allow_operand_rounding=True,
-    )
-    return FoldOperator(
-        spec,
-        LogWeightedSum(("dv",), contraction_precision=precision),
-        FoldMaps(to_factor, to_output),
-    )
+    return attention
 
 
 def build_kernel(sizes: dict[str, int]):
@@ -165,6 +169,7 @@ def main(argv: list[str] | None = None) -> None:
 
     print("experimental attention forward (fixed tiles)")
     print("shape: " + ", ".join(f"{name}={sizes[name]}" for name in sizes))
+    print("shape polynomial: " + str(operator().spec.shape_polynomial()))
     print("tiles: " + ", ".join(f"{name}={value}" for name, value in FIXED_TILES.items()))
     print(f"Experimental CuTile forward: {elapsed_ms(run_experimental, iterations=args.iterations):.3f} ms")
     print(f"PyTorch SDPA forward: {elapsed_ms(run_sdpa, iterations=args.iterations):.3f} ms")

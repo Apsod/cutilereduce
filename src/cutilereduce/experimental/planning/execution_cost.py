@@ -1,35 +1,60 @@
-"""Resource accounting from concrete scheduled SSA, independent of backend names."""
+"""Resource accounting over the unified 5-primitive stage IR and scheduled SSA."""
 
+from __future__ import annotations
+
+from dataclasses import replace
+
+from cutilereduce.core import symbolic as sym
 from cutilereduce.experimental.ir.cost import DTYPE_BYTES, OperationCost, elements, product
 from .accounting import ExecutionScope, ScheduleDomain, ceildiv
-from .analysis import RegionInvocation, estimate_execution_stage
+from .analysis import RegionInvocation, ScheduleCost, estimate_execution_stage
+from .primitives import (
+    FoldMode,
+    FoldStage,
+    MapFoldStage,
+    MapScanStage,
+    MapStage,
+    PrimitivePlan,
+    PrimitiveStage,
+    ScanStage,
+)
 
 
 def analyze_tiled_stage(problem, stage, *, direction="backward"):
-    """Analyze explicit calls, loop-carried additions and commits.
-
-    Uses the existing dense padded upper-bound convention, including idle owners.
-    This first visitor covers the scheduled gradient-stage instruction subset.
-    Unknown instructions fail instead of silently receiving zero cost.
-    """
+    """Analyze explicit calls, loop-carried additions, and commits on a TiledStage."""
     partitions = stage.effective_partitions
     sizes = dict(problem.sizes)
     tiles = {p.axis: p.tile for p in partitions}
     dimensions = sizes | tiles
     loop_axes = (stage.loop.axis.axis,) if stage.loop is not None else ()
-    domain = ScheduleDomain.from_maps(sizes, tiles=tiles,
+    domain = ScheduleDomain.from_maps(
+        sizes,
+        tiles=tiles,
         owners={p.axis: p.programs for p in partitions},
-        iteration_axes=tuple(a for a in sizes if a in tiles), loop_axes=loop_axes,
-        scope=ExecutionScope("backward_owner" if stage.loop is not None else "embed_owner"))
+        iteration_axes=tuple(a for a in sizes if a in tiles),
+        loop_axes=loop_axes,
+        scope=ExecutionScope(
+            "backward_owner" if stage.loop is not None else "embed_owner"
+        ),
+    )
     owners = product(p.programs for p in partitions)
-    steps = (ceildiv(stage.loop.axis.count, next(p.programs for p in partitions
-             if p.axis == stage.loop.axis.axis)) if stage.loop is not None else 1)
+    steps = (
+        ceildiv(
+            stage.loop.axis.count,
+            next(p.programs for p in partitions if p.axis == stage.loop.axis.axis),
+        )
+        if stage.loop is not None
+        else 1
+    )
     work = OperationCost()
     reads = writes = atomics = resident = persistent = allocated = 0
     invocations = []
 
     def nbytes(value, extents=dimensions):
-        return elements(value.signature.axes, extents) * DTYPE_BYTES[value.signature.dtype]
+        return (
+            elements(value.signature.axes, extents)
+            * DTYPE_BYTES[value.signature.dtype]
+        )
 
     def visit(operation, repetitions):
         nonlocal work, reads, writes, atomics, resident, persistent, allocated
@@ -38,26 +63,32 @@ def analyze_tiled_stage(problem, stage, *, direction="backward"):
             cost = problem.bound_region(name, dimensions)
             work += cost.work.scale(repetitions)
             invocations.append(RegionInvocation(name, cost, repetitions, owners))
-            reads += sum(domain.buffer(value).padded_accessed_bytes
-                         for _, value in problem.facts[name].arguments)
-            resident += cost.live_bytes_upper_bound + sum(v for _, v in cost.argument_bytes)
+            reads += sum(
+                domain.buffer(value).padded_accessed_bytes
+                for _, value in problem.facts[name].arguments
+            )
+            resident += cost.live_bytes_upper_bound + sum(
+                v for _, v in cost.argument_bytes
+            )
         elif operation.op == "add":
-            value, = operation.outputs
-            work += OperationCost(arithmetic=elements(value.signature.axes, dimensions) * repetitions)
+            (value,) = operation.outputs
+            work += OperationCost(
+                arithmetic=elements(value.signature.axes, dimensions) * repetitions
+            )
         elif operation.op == "local_zero":
             persistent += sum(nbytes(v) for v in operation.outputs)
         elif operation.op in {"store", "atomic_add_relaxed"}:
-            value, = operation.inputs
+            (value,) = operation.inputs
             amount = nbytes(value) * repetitions
             if operation.op == "store":
                 writes += amount
             else:
                 atomics += amount
-            # Each destination owns one full gradient allocation, independent
-            # of whether its commits occur within or after the serial loop.
             allocated += nbytes(value, sizes)
         else:
-            raise NotImplementedError(f"no scheduled cost rule for {operation.op!r}")
+            raise NotImplementedError(
+                f"no scheduled cost rule for {operation.op!r}"
+            )
 
     for operation in stage.initialization:
         visit(operation, owners)
@@ -66,186 +97,470 @@ def analyze_tiled_stage(problem, stage, *, direction="backward"):
             visit(operation, owners * steps)
     for operation in (*stage.epilogue, *stage.commits):
         visit(operation, owners)
-    return estimate_execution_stage(problem.target, stage.name, direction, work,
-        reads, writes, atomics, resident + persistent, allocated, owners, steps,
-        tuple(invocations), domain)
+    return estimate_execution_stage(
+        problem.target,
+        stage.name,
+        direction,
+        work,
+        reads,
+        writes,
+        atomics,
+        resident + persistent,
+        allocated,
+        owners,
+        steps,
+        tuple(invocations),
+        domain,
+    )
+
+
+def _analyze_symbolic_backward_stage(
+    problem, stage: MapFoldStage | MapScanStage, sizes: dict
+):
+    loop_axis = (
+        stage.scan_axis if isinstance(stage, MapScanStage) else stage.fold_axis
+    )
+    btiles = {
+        **{a.axis: a.tile for a in stage.batch_axes},
+        loop_axis.axis: loop_axis.tile,
+    }
+    bextent = sizes | btiles
+    grid = {a.axis: ceildiv(sizes[a.axis], a.tile) for a in stage.batch_axes}
+    programs = product(grid.values()) * stage.partitions
+    steps = ceildiv(
+        ceildiv(sizes[loop_axis.axis], loop_axis.tile), stage.partitions
+    )
+    final = problem.bound_region(stage.region, bextent)
+    iteration_axes = (
+        *problem.program.spec.batch_axes,
+        problem.program.spec.fold_axes[0],
+    )
+    backward_domain = ScheduleDomain.from_maps(
+        sizes,
+        tiles=btiles,
+        owners=grid | {loop_axis.axis: stage.partitions},
+        iteration_axes=iteration_axes,
+        loop_axes=(loop_axis.axis,),
+        scope=ExecutionScope("backward_owner"),
+    )
+    backward_facts = problem.facts[stage.region]
+    reads = sum(
+        backward_domain.buffer(value).padded_accessed_bytes
+        for _, value in backward_facts.arguments
+    )
+    writes = atomics = persistent = persistent_elems = 0
+    for arg, value in backward_facts.results:
+        if not arg.startswith("partial_grad_input."):
+            continue
+        use = backward_domain.buffer(value)
+        size = use.tile_bytes
+        multiplicity = programs * (steps if use.streamed else 1)
+        ownership = use.ownership
+        if use.persistent:
+            persistent += size
+            persistent_elems += elements(value.axes, bextent)
+        if (
+            isinstance(ownership.owners_per_target, (int, float))
+            and ownership.owners_per_target == 1
+        ):
+            writes += size * multiplicity
+        else:
+            atomics += size * multiplicity
+    work = final.work.scale(programs * steps) + OperationCost(
+        arithmetic=persistent_elems * programs * steps
+    )
+    gradients = sum(
+        elements(spec.axes, sizes) * DTYPE_BYTES[spec.dtype]
+        for spec in problem.program.spec.inputs.values()
+        if spec.differentiable
+    )
+    resident = (
+        final.live_bytes_upper_bound
+        + persistent
+        + sum(v for _, v in final.argument_bytes)
+    )
+    return estimate_execution_stage(
+        problem.target,
+        stage.name,
+        "backward",
+        work,
+        reads,
+        writes,
+        atomics,
+        resident,
+        gradients,
+        programs,
+        steps,
+        (RegionInvocation(stage.region, final, programs * steps, programs),),
+        backward_domain,
+    )
+
+
+def analyze_primitive_stage(problem, stage: PrimitiveStage, sizes: dict):
+    """Cost one canonical primitive stage (`Map`, `Fold`, `MapFold`, `Scan`, `MapScan`)."""
+    carrier = sum(
+        v for _, v in problem.bound_region("map_fold", sizes).result_bytes
+    )
+
+    if isinstance(stage, MapFoldStage):
+        if stage.direction == "backward":
+            if stage.tiled_stage is None:
+                return _analyze_symbolic_backward_stage(problem, stage, sizes), 0, 0, 0
+            return (
+                replace(
+                    analyze_tiled_stage(
+                        problem, stage.tiled_stage, direction="backward"
+                    ),
+                    name=stage.name,
+                ),
+                0,
+                0,
+                0,
+            )
+        tiles = {
+            **{a.axis: a.tile for a in stage.batch_axes},
+            stage.fold_axis.axis: stage.fold_axis.tile,
+        }
+        dims = sizes | tiles
+        owners = product(
+            ceildiv(sizes[a.axis], a.tile) for a in stage.batch_axes
+        )
+        partitions = stage.partitions if stage.partitioned else 1
+        chunks = ceildiv(
+            ceildiv(sizes[stage.fold_axis.axis], partitions),
+            stage.fold_axis.tile,
+        )
+        online = stage.mode is FoldMode.ONLINE
+        full = stage.mode is FoldMode.FULL
+        domain = ScheduleDomain.from_maps(
+            sizes,
+            tiles=tiles,
+            owners={
+                **{
+                    a.axis: ceildiv(sizes[a.axis], a.tile)
+                    for a in stage.batch_axes
+                },
+                stage.fold_axis.axis: partitions,
+            },
+            iteration_axes=(
+                *(a.axis for a in stage.batch_axes),
+                stage.fold_axis.axis,
+            ),
+            loop_axes=(stage.fold_axis.axis,),
+            scope=ExecutionScope("forward_owner"),
+        )
+        region_name = "map_fold_combine" if online else "map_fold"
+        local = problem.bound_region(region_name, dims)
+        count = owners * partitions * chunks
+        tasks = owners * partitions * (1 if (online or full) else chunks)
+        steps = chunks if online else 1
+        calls = [RegionInvocation(region_name, local, count, tasks)]
+        work = local.work.scale(count)
+        if stage.mode is FoldMode.INTRA_TREE:
+            combines = owners * sym.SaturateSub(chunks, 1)
+            combine = problem.bound_region("execution_combine", dims)
+            work += combine.work.scale(combines)
+            calls.append(
+                RegionInvocation("execution_combine", combine, combines, owners)
+            )
+        inputs = [
+            domain.buffer(v) for _, v in problem.facts["map_fold"].arguments
+        ]
+        local_carrier = sum(
+            v for _, v in problem.bound_region("map_fold", dims).result_bytes
+        )
+        carrier_slots = 1 if full else 2
+        if stage.epilogue_region is not None:
+            project = problem.bound_region(stage.epilogue_region, dims)
+            work = work + project.work.scale(owners)
+            visible = sum(
+                v
+                for _, v in problem.bound_region(
+                    stage.epilogue_region, sizes
+                ).result_bytes
+            )
+            saved_carrier = carrier if stage.save_carrier else 0
+            writes = visible + saved_carrier
+            resident = sym.Max(
+                local.live_bytes_upper_bound
+                + sum(v.tile_bytes for v in inputs)
+                + carrier_slots * local_carrier,
+                project.live_bytes_upper_bound + local_carrier,
+            )
+            est = estimate_execution_stage(
+                problem.target,
+                stage.name,
+                "forward",
+                work,
+                sum(v.padded_accessed_bytes for v in inputs),
+                writes,
+                0,
+                resident,
+                writes,
+                tasks,
+                steps,
+                (),
+                domain,
+            )
+            return est, 0, 0, 0
+        partials = carrier * partitions if stage.partitioned else 0
+        scratch = carrier * chunks if stage.mode is FoldMode.INTRA_TREE else 0
+        writes = partials if stage.partitioned else carrier
+        resident = (
+            local.live_bytes_upper_bound
+            + sum(v.tile_bytes for v in inputs)
+            + carrier_slots * local_carrier
+        )
+        est = estimate_execution_stage(
+            problem.target,
+            stage.name,
+            "forward",
+            work,
+            sum(v.padded_accessed_bytes for v in inputs),
+            writes,
+            0,
+            resident,
+            writes,
+            tasks,
+            steps,
+            tuple(calls),
+            domain,
+        )
+        return est, partials, scratch, 0
+
+    if isinstance(stage, (FoldStage, ScanStage)):
+        tiles = {
+            **{a.axis: a.tile for a in stage.batch_axes},
+            stage.fold_axis.axis: stage.fold_axis.tile,
+        }
+        dims = sizes | tiles
+        owners = product(
+            ceildiv(sizes[a.axis], a.tile) for a in stage.batch_axes
+        )
+        local_carrier = sum(
+            v for _, v in problem.bound_region("map_fold", dims).result_bytes
+        )
+        combine = problem.bound_region(stage.region, sizes)
+        count = sym.SaturateSub(stage.partitions, 1)
+        checkpoints = (
+            carrier * stage.partitions
+            if isinstance(stage, ScanStage) and stage.save_checkpoints
+            else 0
+        )
+        reads = carrier * stage.partitions
+        writes = carrier + checkpoints
+        resident = (
+            problem.bound_region(stage.region, dims).live_bytes_upper_bound
+            + 2 * local_carrier
+        )
+        est = estimate_execution_stage(
+            problem.target,
+            stage.name,
+            stage.direction,
+            combine.work.scale(count),
+            reads,
+            writes,
+            0,
+            resident,
+            writes,
+            owners,
+            stage.partitions,
+            (RegionInvocation(stage.region, combine, count, owners),),
+        )
+        return est, 0, 0, checkpoints
+
+    if isinstance(stage, MapStage):
+        if stage.tiled_stage is not None:
+            est = replace(
+                analyze_tiled_stage(
+                    problem, stage.tiled_stage, direction=stage.direction
+                ),
+                name=stage.name,
+            )
+            return est, 0, 0, 0
+        if stage.direction == "forward":
+            local_tiles = (
+                dict(stage.context_tiles)
+                if stage.context_tiles
+                else {a.axis: a.tile for a in stage.axes}
+            )
+            local_dims = sizes | local_tiles
+            project = problem.bound_region(stage.region, local_dims)
+            batch_names = tuple(a.axis for a in stage.axes)
+            project_owners = product(
+                ceildiv(sizes[a.axis], a.tile) for a in stage.axes
+            )
+            project_domain = ScheduleDomain.from_maps(
+                sizes,
+                tiles=local_tiles,
+                owners={
+                    a.axis: ceildiv(sizes[a.axis], a.tile) for a in stage.axes
+                },
+                iteration_axes=batch_names,
+                scope=ExecutionScope(stage.scope_name),
+            )
+            reads = (
+                carrier
+                if stage.reads_carrier
+                else sum(
+                    v
+                    for _, v in problem.bound_region(
+                        stage.region, sizes
+                    ).argument_bytes
+                )
+            )
+            out_bytes = sum(
+                v
+                for _, v in problem.bound_region(stage.region, sizes).result_bytes
+            )
+            in_tile_bytes = (
+                sum(
+                    v
+                    for _, v in problem.bound_region(
+                        "map_fold", local_dims
+                    ).result_bytes
+                )
+                if stage.reads_carrier
+                else sum(v for _, v in project.argument_bytes)
+            )
+            est = estimate_execution_stage(
+                problem.target,
+                stage.name,
+                "forward",
+                project.work.scale(project_owners),
+                reads,
+                out_bytes,
+                0,
+                project.live_bytes_upper_bound + in_tile_bytes,
+                out_bytes,
+                project_owners,
+                1,
+                (
+                    RegionInvocation(
+                        stage.region, project, project_owners, project_owners
+                    ),
+                ),
+                project_domain,
+            )
+            return est, 0, 0, 0
+        full_embed = all(a.tile == sizes[a.axis] for a in stage.axes)
+        etiles = (
+            sizes
+            if full_embed
+            else sizes | {a.axis: a.tile for a in stage.axes}
+        )
+        embed_tasks = (
+            1
+            if full_embed
+            else product(ceildiv(sizes[a.axis], a.tile) for a in stage.axes)
+        )
+        embed = problem.bound_region(stage.region, etiles)
+        accumulator = sum(
+            v for _, v in problem.bound_region(stage.region, sizes).result_bytes
+        )
+        batch_names = tuple(a.axis for a in stage.axes)
+        embed_domain = ScheduleDomain.from_maps(
+            sizes,
+            tiles=etiles,
+            owners=(
+                {a: 1 for a in batch_names}
+                if full_embed
+                else {
+                    a.axis: ceildiv(sizes[a.axis], a.tile) for a in stage.axes
+                }
+            ),
+            iteration_axes=batch_names,
+            scope=ExecutionScope(stage.scope_name),
+        )
+        est = estimate_execution_stage(
+            problem.target,
+            stage.name,
+            "backward",
+            embed.work.scale(embed_tasks),
+            sum(v for _, v in embed.argument_bytes) * embed_tasks,
+            accumulator,
+            0,
+            embed.live_bytes_upper_bound + sum(v for _, v in embed.argument_bytes),
+            accumulator,
+            embed_tasks,
+            1,
+            (RegionInvocation(stage.region, embed, embed_tasks, embed_tasks),),
+            embed_domain,
+        )
+        return est, 0, 0, 0
+
+    if isinstance(stage, MapScanStage):
+        if stage.tiled_stage is None:
+            return _analyze_symbolic_backward_stage(problem, stage, sizes), 0, 0, 0
+        est = replace(
+            analyze_tiled_stage(
+                problem, stage.tiled_stage, direction=stage.direction
+            ),
+            name=stage.name,
+        )
+        return est, 0, 0, 0
+
+    raise NotImplementedError(f"unsupported primitive stage {type(stage)!r}")
+
+
+def analyze_primitive_plan(problem, plan: PrimitivePlan) -> ScheduleCost:
+    """Derive ScheduleCost from a canonical 5-primitive PrimitivePlan."""
+    sizes = dict(plan.sizes)
+    carrier = sum(
+        v for _, v in problem.bound_region("map_fold", sizes).result_bytes
+    )
+    stages = []
+    partials = 0
+    scratch = 0
+    checkpoints = 0
+    fused_forward = False
+    fused_save_carrier = False
+    embed_allocated = 0
+    has_backward = bool(plan.backward_stages)
+
+    for stage in plan.stages:
+        if (
+            isinstance(stage, MapFoldStage)
+            and stage.direction == "forward"
+            and stage.epilogue_region is not None
+        ):
+            fused_forward = True
+            fused_save_carrier = stage.save_carrier
+        est, p_bytes, s_bytes, c_bytes = analyze_primitive_stage(
+            problem, stage, sizes
+        )
+        stages.append(est)
+        partials += p_bytes
+        scratch += s_bytes
+        checkpoints += c_bytes
+        if stage.direction == "backward" and isinstance(stage, MapStage):
+            embed_allocated = est.allocated_bytes
+
+    if fused_forward:
+        saved = carrier if (fused_save_carrier and has_backward) else 0
+        auxiliary = saved
+    else:
+        saved = (carrier + checkpoints) if has_backward else 0
+        auxiliary = sym.Max(partials + carrier + checkpoints, scratch + carrier)
+
+    if has_backward:
+        auxiliary = sym.Max(auxiliary, saved + embed_allocated)
+
+    return ScheduleCost(tuple(stages), auxiliary, saved, plan.convention)
 
 
 def analyze_implementation(problem, implementation, baseline=None):
-    """Derive costs from the backend's concrete shared execution-IR root."""
-    from .backend import BoundExecution, TiledExecution
+    """Derive costs from the backend's canonical PrimitivePlan."""
+    del baseline
     execution = implementation.execution
-    if isinstance(execution, BoundExecution):
-        return analyze_bound_plan(problem, execution.forward, backward=execution.backward,
-                                  gradient_stage=execution.gradient_stage)
-    if isinstance(execution, TiledExecution):
-        return analyze_online_plan(problem, execution.forward, execution.backward)
-    raise NotImplementedError("backend did not provide supported execution IR")
+    if isinstance(execution, PrimitivePlan):
+        return analyze_primitive_plan(problem, execution)
+    raise NotImplementedError("backend did not provide a PrimitivePlan execution IR")
 
 
-def analyze_bound_plan(problem, forward, *, backward=None, gradient_stage=None):
-    """Cost the bound recursive fold IR also consumed by native code generation.
-
-    Keeps the established padded-domain/linear-combine convention. Topologies,
-    partitioning and tile bounds are read from bound loops, never family names.
-    """
-    from cutilereduce.core import symbolic as sym
-    from .bound import BoundLoop, BoundLeaf, BoundLoopKind
-    from .templates import FoldTopology, RegionCall, MapFoldRegion, Reference
-    from .analysis import ScheduleCost
-
-    sizes = dict(forward.sizes)
-    axis = problem.program.spec.fold_axes[0]
-    batch = problem.program.spec.batch_axes
-    first = forward.forward[0]
-    root = first.bindings[0].expression
-    partition = root if isinstance(root, BoundLoop) and root.operation == "map" else None
-    fold = partition.body if partition is not None else root
-    if not isinstance(fold, BoundLoop) or fold.operation != "carrier_fold":
-        raise NotImplementedError("expected a bound carrier-fold execution")
-    if not isinstance(fold.body, BoundLeaf) or not isinstance(fold.body.expression, MapFoldRegion):
-        raise NotImplementedError("nested carrier-fold execution requires a cost rule")
-    tiles = {a: dict(first.tile_sizes)[a] for a in (*batch, axis)}
-    tiles[axis] = fold.iteration.grain
-    dims = sizes | tiles
-    partitions = partition.iteration.count if partition is not None else 1
-    chunks = ceildiv(ceildiv(sizes[axis], partitions), fold.iteration.grain)
-    owners = product(ceildiv(sizes[a], tiles[a]) for a in batch)
-    online = fold.topology is FoldTopology.ONLINE and fold.iteration.loop is not BoundLoopKind.PARALLEL
-    domain = ScheduleDomain.from_maps(sizes, tiles=tiles,
-        owners={**{a: ceildiv(sizes[a], tiles[a]) for a in batch}, axis: partitions},
-        iteration_axes=(*batch, axis), loop_axes=(axis,), scope=ExecutionScope("forward_owner"))
-    stages = []
-
-    def region(name, extents=dims):
-        return problem.bound_region(name, extents)
-
-    def outputs(name, extents=dims):
-        return sum(value for _, value in region(name, extents).result_bytes)
-
-    def emit(name, work, read, write, resident, allocated, tasks, steps=1, calls=(), accounting=None, direction="forward"):
-        stages.append(estimate_execution_stage(problem.target, name, direction, work,
-            read, write, 0, resident, allocated, tasks, steps, calls, accounting))
-
-    local = region("map_fold_combine" if online else "map_fold")
-    count = owners * partitions * chunks
-    tasks = owners * partitions * (1 if online else chunks)
-    calls = [RegionInvocation("map_fold_combine" if online else "map_fold", local, count, tasks)]
-    work = local.work.scale(count)
-    if not online:
-        combines = owners * sym.SaturateSub(chunks, 1)
-        combine = region("execution_combine")
-        work += combine.work.scale(combines)
-        calls.append(RegionInvocation("execution_combine", combine, combines, owners))
-    inputs = [domain.buffer(value) for _, value in problem.facts["map_fold"].arguments]
-    carrier = outputs("map_fold", sizes)
-    local_carrier = outputs("map_fold")
-    partials = carrier * partitions if partition is not None else 0
-    scratch = carrier * chunks if not online else 0
-    emit("map_fold", work, sum(v.padded_accessed_bytes for v in inputs), partials if partition is not None else carrier,
-         local.live_bytes_upper_bound + sum(v.tile_bytes for v in inputs) + 2 * local_carrier,
-         partials if partition is not None else carrier, tasks, chunks if online else 1, tuple(calls), domain)
-    checkpoints = 0
-    for stage in forward.forward[1:]:
-        expressions = tuple(binding.expression for binding in stage.bindings)
-        scans = any(isinstance(e, BoundLoop) and e.operation in {"exclusive_scan", "inclusive_scan"}
-                    for e in expressions)
-        projection = any(isinstance(e, BoundLeaf) and isinstance(e.expression, RegionCall)
-                         and e.expression.region == "project_output" for e in expressions)
-        if projection:
-            # Native emission runs projection within the same output owner tile.
-            local_dims = dims
-            project = region("project_output", local_dims)
-            project_owners = product(ceildiv(sizes[a], local_dims[a]) for a in batch)
-            project_domain = ScheduleDomain.from_maps(sizes, tiles={a: local_dims[a] for a in tiles},
-                owners={a: ceildiv(sizes[a], local_dims[a]) for a in batch},
-                iteration_axes=batch, scope=ExecutionScope("project_owner"))
-            emit("project_output", project.work.scale(project_owners), carrier,
-                 outputs("project_output", sizes), project.live_bytes_upper_bound + outputs("map_fold", local_dims),
-                 outputs("project_output", sizes), project_owners,
-                 calls=(RegionInvocation("project_output", project, project_owners, project_owners),), accounting=project_domain)
-        elif partition is not None and (scans or any(isinstance(e, BoundLoop) and e.operation == "carrier_fold"
-             and isinstance(e.body, BoundLeaf) and isinstance(e.body.expression, Reference) for e in expressions)):
-            checkpoints = carrier * partitions if scans and backward is not None else 0
-            combine = region("execution_combine", sizes)
-            count = sym.SaturateSub(partitions, 1)
-            emit("scan_partials" if checkpoints else "combine_partials", combine.work.scale(count),
-                 partials, carrier + checkpoints, region("execution_combine").live_bytes_upper_bound + 2 * local_carrier,
-                 carrier + checkpoints, owners, partitions,
-                 (RegionInvocation("execution_combine", combine, count, owners),))
-        else:
-            raise NotImplementedError(f"no execution accounting rule for bound stage {stage.name!r}")
-    saved = carrier + checkpoints if backward is not None else 0
-    auxiliary = sym.Max(partials + carrier + checkpoints, scratch + carrier)
-    if backward is not None:
-        embed_stage = backward.backward[0]
-        call = embed_stage.bindings[0].expression
-        if not isinstance(call, BoundLeaf) or not isinstance(call.expression, RegionCall):
-            raise NotImplementedError("expected a bound embed region call")
-        embed = region(call.expression.region, sizes)
-        accumulator = outputs(call.expression.region, sizes)
-        embed_domain = ScheduleDomain.from_maps(sizes, tiles=sizes,
-            owners={a: 1 for a in batch}, iteration_axes=batch, scope=ExecutionScope("embed_owner"))
-        emit("embed_output_vjp", embed.work, sum(v for _, v in embed.argument_bytes), accumulator,
-             embed.live_bytes_upper_bound + sum(v for _, v in embed.argument_bytes), accumulator, 1,
-             calls=(RegionInvocation(call.expression.region, embed, 1, 1),), accounting=embed_domain, direction="backward")
-        if gradient_stage is None:
-            raise NotImplementedError("a realized gradient stage is required")
-        gradient = analyze_tiled_stage(problem, gradient_stage)
-        from dataclasses import replace
-        stages.append(replace(gradient, name="map_finalize_map_vjp"))
-        auxiliary = sym.Max(auxiliary, saved + accumulator)
-    return ScheduleCost(tuple(stages), auxiliary, saved, "IR-derived bound execution; CPU physical region refinements")
-
-
-def analyze_online_plan(problem, forward, backward=None):
-    """Analyze a fused online fold DAG and its explicit saved-state buffers."""
-    from cutilereduce.core import symbolic as sym
-    from .analysis import ScheduleCost
-    from .ssa import TiledPlan
-    plan = forward.implementation
-    if not isinstance(plan, TiledPlan) or len(plan.stages) != 1:
-        raise NotImplementedError("expected a single online tiled stage")
-    stage, = plan.stages
-    if stage.loop is None:
-        raise NotImplementedError("online stage requires a serial loop")
-    sizes = dict(forward.shape)
-    partitions = stage.effective_partitions
-    tiles = {p.axis: p.tile for p in partitions}
-    dims = sizes | tiles
-    domain = ScheduleDomain.from_maps(sizes, tiles=tiles,
-        owners={p.axis: p.programs for p in partitions},
-        iteration_axes=(*problem.program.spec.batch_axes, *problem.program.spec.fold_axes),
-        loop_axes=(stage.loop.axis.axis,), scope=ExecutionScope("forward_owner"))
-    owners = product(p.programs for p in partitions)
-    steps = stage.loop.axis.count
-    calls = tuple(o for o in stage.loop.body if o.op == "call_region")
-    if len(calls) != 1 or any(o.op != "call_region" for o in stage.loop.body):
-        raise NotImplementedError("online body must contain one region call")
-    local = problem.bound_region(dict(calls[0].attributes)["region"], dims)
-    project_call, = stage.epilogue
-    project = problem.bound_region(dict(project_call.attributes)["region"], dims)
-    work = local.work.scale(owners * steps) + project.work.scale(owners)
-    input_uses = [domain.buffer(v) for _, v in problem.facts["map_fold"].arguments]
-    carrier = problem.bound_region("map_fold", dims)
-    local_carrier = sum(v for _, v in carrier.result_bytes)
-    resident = sym.Max(local.live_bytes_upper_bound + sum(v.tile_bytes for v in input_uses) + 2 * local_carrier,
-                       project.live_bytes_upper_bound + local_carrier)
-    writes = sum(elements(op.inputs[0].signature.axes, sizes) * DTYPE_BYTES[op.inputs[0].signature.dtype]
-                 for op in stage.commits)
-    saved = sum(elements(signature.axes, sizes) * DTYPE_BYTES[signature.dtype]
-                for buffer in plan.buffers for _, signature in buffer.signatures)
-    first = estimate_execution_stage(problem.target, "map_fold_online", "forward", work,
-        sum(v.padded_accessed_bytes for v in input_uses), writes + saved,
-        resident=resident, allocated=writes + saved, tasks=owners, steps=steps, domain=domain)
-    stages = [first]
-    auxiliary = saved
-    if backward is not None:
-        embed_stage, final_stage = backward.implementation.stages
-        embed = analyze_tiled_stage(problem, embed_stage)
-        # The embed call has no loop; retain the established live-SSA convention.
-        from dataclasses import replace
-        stages.extend((replace(embed, name="embed_output_vjp"),
-                       replace(analyze_tiled_stage(problem, final_stage), name="map_finalize_map_vjp")))
-        auxiliary = sym.Max(auxiliary, saved + embed.allocated_bytes)
-    return ScheduleCost(tuple(stages), auxiliary, saved, "IR-derived tiled execution; generic physical estimates")
+__all__ = [
+    "analyze_implementation",
+    "analyze_primitive_plan",
+    "analyze_primitive_stage",
+    "analyze_tiled_stage",
+]

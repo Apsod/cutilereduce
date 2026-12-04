@@ -2,17 +2,72 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 import math
 
 from cutilereduce.experimental.ir.ops import (
     COMPARISONS,
+    ELEMENTWISE_OPS,
+    FLOAT_DTYPES,
+    INTEGER_DTYPES,
     REDUCTIONS,
     SCANS,
-    ELEMENTWISE_OPS,
     validate_elementwise,
 )
+
+
+_BUILDER_STACK: ContextVar[tuple[TensorBuilder, ...]] = ContextVar(
+    "cutilereduce_builder_stack", default=()
+)
+
+
+@contextmanager
+def trace_scope(builder: TensorBuilder) -> Iterator[TensorBuilder]:
+    """Bind ``builder`` as the active scoped TensorBuilder (re-entrant)."""
+    token = _BUILDER_STACK.set((*_BUILDER_STACK.get(), builder))
+    try:
+        yield builder
+    finally:
+        _BUILDER_STACK.reset(token)
+
+
+def current_builder() -> TensorBuilder:
+    """Return the innermost active scoped TensorBuilder for nullary ops."""
+    stack = _BUILDER_STACK.get()
+    if not stack:
+        raise RuntimeError(
+            "no active trace_scope; pass ctx explicitly or enter `with trace_scope(ctx):`"
+        )
+    return stack[-1]
+
+
+def _resolve_builder(*operands: object) -> TensorBuilder:
+    """Derive the owning TensorBuilder from TensorValue operands or active scope."""
+    builders: list[TensorBuilder] = []
+    for operand in operands:
+        if isinstance(operand, TensorValue) and all(
+            operand.builder is not existing for existing in builders
+        ):
+            builders.append(operand.builder)
+    if len(builders) > 1:
+        raise ValueError("cannot mix values from different tensor programs")
+    if builders:
+        builder = builders[0]
+        stack = _BUILDER_STACK.get()
+        if stack and builder in stack[:-1] and stack[-1] is not builder:
+            raise ValueError(
+                "cannot use value from outer trace_scope inside nested trace_scope"
+            )
+        return builder
+    return current_builder()
+
+
+def _normalize_axes(over: str | tuple[str, ...]) -> tuple[str, ...]:
+    return (over,) if isinstance(over, str) else tuple(over)
 
 
 @dataclass(frozen=True)
@@ -221,7 +276,7 @@ class TensorRegion:
         return "\n".join(lines)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class TensorValue:
     builder: TensorBuilder
     id: int
@@ -237,6 +292,42 @@ class TensorValue:
     @property
     def dtype(self) -> str:
         return self.node.dtype
+
+    def same_node(self, other: object) -> bool:
+        """Structural SSA identity check (same builder instance and node ID)."""
+        return (
+            isinstance(other, TensorValue)
+            and self.builder is other.builder
+            and self.id == other.id
+        )
+
+    def eq(self, other: TensorValue | int | float | bool) -> TensorValue:
+        return self.builder.compare("equal", self, other)
+
+    def ne(self, other: TensorValue | int | float | bool) -> TensorValue:
+        return self.builder.compare("not_equal", self, other)
+
+    def __eq__(self, other: object) -> Any:
+        if isinstance(other, (TensorValue, int, float, bool)):
+            return self.eq(other)
+        return NotImplemented
+
+    def __ne__(self, other: object) -> Any:
+        if isinstance(other, (TensorValue, int, float, bool)):
+            return self.ne(other)
+        return NotImplemented
+
+    def __lt__(self, other: TensorValue | int | float) -> TensorValue:
+        return self.builder.compare("less", self, other)
+
+    def __le__(self, other: TensorValue | int | float) -> TensorValue:
+        return self.builder.compare("less_equal", self, other)
+
+    def __gt__(self, other: TensorValue | int | float) -> TensorValue:
+        return self.builder.compare("greater", self, other)
+
+    def __ge__(self, other: TensorValue | int | float) -> TensorValue:
+        return self.builder.compare("greater_equal", self, other)
 
     def __add__(self, other: TensorValue | int | float) -> TensorValue:
         return self.builder.elementwise("add", self, other)
@@ -306,17 +397,89 @@ class TensorValue:
 
     def __bool__(self) -> bool:
         raise TypeError(
-            "symbolic tensors have no Python truth value; use ctx.where and logical operations"
+            "symbolic tensors have no Python truth value; use where and logical operations"
+        )
+
+    def exp(self) -> TensorValue:
+        return self.builder.exp(self)
+
+    def exp2(self) -> TensorValue:
+        return self.builder.exp2(self)
+
+    def log(self) -> TensorValue:
+        return self.builder.log(self)
+
+    def log2(self) -> TensorValue:
+        return self.builder.log2(self)
+
+    def sqrt(self) -> TensorValue:
+        return self.builder.sqrt(self)
+
+    def rsqrt(self) -> TensorValue:
+        return self.builder.rsqrt(self)
+
+    def sin(self) -> TensorValue:
+        return self.builder.sin(self)
+
+    def cos(self) -> TensorValue:
+        return self.builder.cos(self)
+
+    def tanh(self) -> TensorValue:
+        return self.builder.tanh(self)
+
+    def sigmoid(self) -> TensorValue:
+        return self.builder.sigmoid(self)
+
+    def log1p(self) -> TensorValue:
+        return self.builder.log1p(self)
+
+    def expm1(self) -> TensorValue:
+        return self.builder.expm1(self)
+
+    def softplus(self) -> TensorValue:
+        return self.builder.softplus(self)
+
+    def clamp(
+        self,
+        *,
+        min: int | float | None = None,
+        max: int | float | None = None,
+    ) -> TensorValue:
+        return self.builder.clamp(self, min=min, max=max)
+
+    def cast(self, dtype: str) -> TensorValue:
+        return self.builder.cast(self, dtype)
+
+    def detach(self) -> TensorValue:
+        return self.builder.stop_gradient(self)
+
+    def sum(self, over: str | tuple[str, ...]) -> TensorValue:
+        return self.builder.reduce("sum", self, _normalize_axes(over))
+
+    def max(self, over: str | tuple[str, ...]) -> TensorValue:
+        return self.builder.reduce("max", self, _normalize_axes(over))
+
+    def contract(
+        self,
+        other: TensorValue,
+        *,
+        over: str | tuple[str, ...],
+        dtype: str | None = None,
+        precision: ContractionPrecision | None = None,
+    ) -> TensorValue:
+        return self.builder.contract(
+            self, other, over=_normalize_axes(over), dtype=dtype, precision=precision
         )
 
 
 class TensorBuilder:
     """Construct tensor expressions while retaining axis dependencies."""
 
-    def __init__(self, axes: tuple[str, ...]):
+    def __init__(self, axes: tuple[str, ...], *, precision_policy: Any = None):
         if len(set(axes)) != len(axes):
             raise ValueError(f"duplicate axes: {axes}")
         self.axes = axes
+        self.precision_policy = precision_policy
         self.nodes: list[TensorNode] = []
         self.outputs: list[tuple[str, int]] = []
 
@@ -334,6 +497,11 @@ class TensorBuilder:
         dtype: str,
         **attributes: Any,
     ) -> TensorValue:
+        stack = _BUILDER_STACK.get()
+        if stack and self in stack[:-1] and stack[-1] is not self:
+            raise ValueError(
+                "cannot emit into an outer trace_scope while a nested trace_scope is active"
+            )
         node = TensorNode(
             id=len(self.nodes),
             op=op,
@@ -357,7 +525,9 @@ class TensorBuilder:
             raise ValueError("axis indices require int32 or int64 dtype")
         return self._add("axis_index", (), (axis,), dtype, axis=axis)
 
-    def constant(self, value: int | float, dtype: str = "float32") -> TensorValue:
+    def constant(
+        self, value: int | float | bool, dtype: str = "float32"
+    ) -> TensorValue:
         return self._add("constant", (), (), dtype, value=value)
 
     def zero(self, axes: tuple[str, ...], dtype: str = "float32") -> TensorValue:
@@ -365,17 +535,33 @@ class TensorBuilder:
         return self._add("zero", (), self._ordered(set(axes)), dtype)
 
     def full(
-        self, axes: tuple[str, ...], value: int | float, dtype: str = "float32"
+        self, axes: tuple[str, ...], value: int | float | bool, dtype: str = "float32"
     ) -> TensorValue:
         ordered_axes = self._ordered(set(axes))
         return self._add("full", (), ordered_axes, dtype, value=value)
 
-    def _value(self, value: TensorValue | int | float, dtype: str) -> TensorValue:
+    def _coerce_scalar(self, value: int | float | bool, dtype: str) -> TensorValue:
+        if dtype == "bool":
+            if type(value) is not bool:
+                raise TypeError(f"bool operand requires a Python bool literal, got {type(value).__name__}")
+        elif dtype in INTEGER_DTYPES:
+            if type(value) is not int:
+                raise TypeError(f"{dtype} operand requires a Python int literal, got {type(value).__name__}")
+        elif dtype in FLOAT_DTYPES:
+            if type(value) not in {int, float}:
+                raise TypeError(f"{dtype} operand requires a numeric literal, got {type(value).__name__}")
+        else:
+            raise ValueError(f"unsupported scalar coercion dtype: {dtype!r}")
+        return self.constant(value, dtype)
+
+    def _value(
+        self, value: TensorValue | int | float | bool, dtype: str
+    ) -> TensorValue:
         if isinstance(value, TensorValue):
             if value.builder is not self:
                 raise ValueError("cannot mix values from different tensor programs")
             return value
-        return self.constant(value, dtype)
+        return self._coerce_scalar(value, dtype)
 
     def elementwise(
         self,
@@ -519,11 +705,13 @@ class TensorBuilder:
         return self.maximum(lhs, right) + self.log1p(self.exp(-self.abs(difference)))
 
     def compare(
-        self, op: str, lhs: TensorValue, rhs: TensorValue | int | float
+        self, op: str, lhs: TensorValue, rhs: TensorValue | int | float | bool
     ) -> TensorValue:
         if op not in COMPARISONS:
             raise ValueError(f"unknown comparison: {op!r}")
         self._value(lhs, lhs.dtype)
+        if lhs.dtype == "bool" and op not in {"eq", "ne", "equal", "not_equal"}:
+            raise ValueError(f"ordered comparison {op!r} is not supported on bool tensors")
         right = self._value(rhs, lhs.dtype)
         if lhs.dtype != right.dtype:
             raise ValueError(
@@ -535,23 +723,41 @@ class TensorBuilder:
     def where(
         self,
         condition: TensorValue,
-        when_true: TensorValue,
-        when_false: TensorValue,
+        when_true: TensorValue | int | float | bool,
+        when_false: TensorValue | int | float | bool,
+        *,
+        dtype: str | None = None,
     ) -> TensorValue:
-        for value in (condition, when_true, when_false):
-            self._value(value, value.dtype)
-        if when_true.dtype != when_false.dtype:
-            raise ValueError(
-                "where branches require matching dtypes; use an explicit cast"
-            )
+        if not isinstance(condition, TensorValue):
+            raise TypeError("where condition must be a symbolic TensorValue")
+        self._value(condition, condition.dtype)
         if condition.dtype != "bool":
             raise ValueError("where condition must have bool dtype")
-        axes = self._ordered(
-            set(condition.axes) | set(when_true.axes) | set(when_false.axes)
-        )
-        return self._add(
-            "where", (condition, when_true, when_false), axes, when_true.dtype
-        )
+        tensor_dtypes = [
+            branch.dtype
+            for branch in (when_true, when_false)
+            if isinstance(branch, TensorValue)
+        ]
+        if not tensor_dtypes:
+            if dtype is None:
+                raise ValueError(
+                    "where with two scalar branches requires an explicit dtype=..."
+                )
+            target_dtype = dtype
+        else:
+            if len(set(tensor_dtypes)) > 1:
+                raise ValueError(
+                    "where branches require matching dtypes; use an explicit cast"
+                )
+            target_dtype = tensor_dtypes[0]
+            if dtype is not None and dtype != target_dtype:
+                raise ValueError(
+                    f"explicit where dtype {dtype!r} conflicts with branch dtype {target_dtype!r}"
+                )
+        left = self._value(when_true, target_dtype)
+        right = self._value(when_false, target_dtype)
+        axes = self._ordered(set(condition.axes) | set(left.axes) | set(right.axes))
+        return self._add("where", (condition, left, right), axes, target_dtype)
 
     def mask_identity(
         self,
@@ -668,7 +874,18 @@ class TensorBuilder:
             reduce=self._ordered(reduced),
         )
         output_axes = self._ordered(lhs_axes | rhs_axes)
-        result_dtype = dtype or lhs.dtype
+        if dtype is not None:
+            result_dtype = dtype
+        elif self.precision_policy is not None:
+            result_dtype = self.precision_policy.default_result_dtype(
+                partition, lhs.dtype
+            )
+        else:
+            result_dtype = lhs.dtype
+        if precision is None and self.precision_policy is not None:
+            precision = self.precision_policy.for_contraction(
+                partition, result_dtype
+            )
         if precision is not None:
             if (
                 precision.accumulator_dtype is not None
@@ -749,8 +966,8 @@ class TensorBuilder:
 class TensorRegionBuilder(TensorBuilder):
     """Symbolically construct a region from formal tensor arguments."""
 
-    def __init__(self, axes: tuple[str, ...]):
-        super().__init__(axes)
+    def __init__(self, axes: tuple[str, ...], *, precision_policy: Any = None):
+        super().__init__(axes, precision_policy=precision_policy)
         self.arguments: list[tuple[str, int]] = []
 
     def expect(
@@ -797,4 +1014,6 @@ __all__ = [
     "TensorRegionBuilder",
     "TensorSignature",
     "TensorValue",
+    "current_builder",
+    "trace_scope",
 ]

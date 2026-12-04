@@ -1,6 +1,6 @@
 """General fold-algebra contracts and concrete algebra instances."""
 
-from .add import Add, AddMonoid
+from .add import Add, AddMonoid, ScalarRecord
 from .affine import Affine, AffineMonoid, LogScaleAffine
 from .affine_lws import (
     AffineLWS,
@@ -10,20 +10,32 @@ from .affine_lws import (
 from .base import (
     AlgebraStructure,
     AlgebraValue,
-    FoldAlgebra,
+    CompositeStructure,
+    CompositeValue,
     FinalizeContext,
+    FoldAlgebra,
     Monoid,
     PartialSemigroup,
     ScanResult,
-    CompositeStructure,
-    CompositeValue,
     StructuredValue,
     TensorField,
     TensorStructure,
+    is_algebra_record,
+    is_composite_algebra_value,
+    is_flat_algebra_value,
+    rebuild_like,
+    record,
     value_leaves,
 )
-from .lse import LogSumExp
-from .lws import LogWeightedSum
+from .lse import LSEExecutionMonoid, LSEExecutionState, LogAddExpMonoid, LogSumExp
+from .lws import (
+    LWSAccumulator,
+    LWSExecutionMonoid,
+    LWSExecutionState,
+    LWSFactor,
+    LogWeightedMonoid,
+    LogWeightedSum,
+)
 from .product import Product, ProductAlgebra, ProductMonoid, ProductSemigroup
 from .semidirect import (
     SemidirectProduct,
@@ -41,25 +53,39 @@ __all__ = [
     "AffineMonoid",
     "AlgebraStructure",
     "AlgebraValue",
-    "FoldAlgebra",
-    "FinalizeContext",
-    "Monoid",
-    "PartialSemigroup",
-    "ScanResult",
-    "LogSumExp",
-    "LogWeightedSum",
-    "LogScaleAffine",
     "CompositeStructure",
     "CompositeValue",
+    "FinalizeContext",
+    "FoldAlgebra",
+    "LSEExecutionMonoid",
+    "LSEExecutionState",
+    "LWSAccumulator",
+    "LWSExecutionMonoid",
+    "LWSExecutionState",
+    "LWSFactor",
+    "LogAddExpMonoid",
+    "LogScaleAffine",
+    "LogSumExp",
+    "LogWeightedMonoid",
+    "LogWeightedSum",
+    "Monoid",
+    "PartialSemigroup",
     "Product",
     "ProductAlgebra",
     "ProductMonoid",
     "ProductSemigroup",
+    "ScalarRecord",
+    "ScanResult",
     "SemidirectProduct",
     "SemidirectProductAlgebra",
     "SemidirectProductMonoid",
     "StructuredValue",
     "TensorField",
     "TensorStructure",
+    "is_algebra_record",
+    "is_composite_algebra_value",
+    "is_flat_algebra_value",
+    "rebuild_like",
+    "record",
     "value_leaves",
 ]

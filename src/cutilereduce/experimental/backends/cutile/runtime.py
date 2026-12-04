@@ -73,19 +73,62 @@ class CompiledCuTileFold:
             if tensor.dtype != getattr(torch, spec.dtype) or tensor.shape != tuple(self.sizes[a] for a in spec.axes):
                 raise ValueError(f"{name} shape or dtype mismatch")
         outputs = self._allocate(self.problem.project_output, self.problem.project_output.results, device)
-        saved = (self._allocate(self.problem.map_fold, self.problem.map_fold.results, device)
-                 if self.backward_schedule is not None else {})
-        stage = self.forward_schedule.implementation.stages[0]
+        saved_carrier = (self._allocate(self.problem.map_fold, self.problem.map_fold.results, device)
+                         if self.backward_schedule is not None else {})
+        stages = self.forward_schedule.implementation.stages
         values = dict(zip(self.problem.spec.inputs, inputs, strict=True))
-        args = tuple(values[b.name] for b in stage.bindings) + tuple(outputs.values()) + tuple(saved.values())
-        self._launch(stage, self.forward_module, args, torch.cuda.current_stream(device))
-        return tuple(outputs.values()), saved
+        stream = torch.cuda.current_stream(device)
+        if len(stages) == 1:
+            stage = stages[0]
+            args = tuple(values[b.name] for b in stage.bindings) + tuple(outputs.values()) + tuple(saved_carrier.values())
+            self._launch(stage, self.forward_module, args, stream)
+            return tuple(outputs.values()), saved_carrier
+        stage0, stage1 = stages
+        partition_count = int(dict(stage1.epilogue[0].attributes)["partition_count"])
+        partials = {
+            name: torch.empty(
+                (partition_count, *(self.sizes[a] for a in self.problem.map_fold.nodes[i].axes)),
+                dtype=getattr(torch, self.problem.map_fold.nodes[i].dtype),
+                device=device,
+            )
+            for name, i in self.problem.map_fold.results
+        }
+        has_ckpt = (
+            any(b.name == "checkpoint_execution" for b in self.forward_schedule.implementation.buffers)
+            and self.backward_schedule is not None
+        )
+        checkpoints = (
+            {
+                f"checkpoint_{name}": torch.empty(
+                    (partition_count, *(self.sizes[a] for a in self.problem.map_fold.nodes[i].axes)),
+                    dtype=getattr(torch, self.problem.map_fold.nodes[i].dtype),
+                    device=device,
+                )
+                for name, i in self.problem.map_fold.results
+            }
+            if has_ckpt
+            else {}
+        )
+        args0 = tuple(values[b.name] for b in stage0.bindings) + tuple(partials.values())
+        self._launch(stage0, self.forward_module, args0, stream)
+        args1 = (
+            tuple(partials.values())
+            + tuple(outputs.values())
+            + tuple(saved_carrier.values())
+            + tuple(checkpoints.values())
+        )
+        self._launch(stage1, self.forward_module, args1, stream)
+        return tuple(outputs.values()), dict(saved_carrier) | checkpoints
 
     def _backward_values_context(self, inputs, saved, cotangents):
         if self.backward_schedule is None:
             raise ValueError("fold was compiled without backward")
         values = dict(zip(self.problem.spec.inputs, inputs, strict=True))
-        values.update({name.replace("execution.", "saved_execution.", 1): tensor for name, tensor in saved.items()})
+        for name, tensor in saved.items():
+            if name.startswith("execution."):
+                values[name.replace("execution.", "saved_execution.", 1)] = tensor
+            elif name.startswith("checkpoint_execution."):
+                values[name.replace("checkpoint_execution.", "prefix.", 1)] = tensor
         for (name, _), cotangent in zip(self.problem.project_output.results, cotangents, strict=True):
             values[f"grad_output.{name.removeprefix('output.')}"] = cotangent.contiguous()
         return values
@@ -115,13 +158,22 @@ class CompiledCuTileFold:
         assert self.backward_schedule is not None
         _, finalize = self.backward_schedule.implementation.stages
         values.update(accumulator)
-        region = self.problem.map_finalize_map_vjp
+        region = (
+            self.problem.map_finalize_map_vjp_accumulate
+            if self.problem.requires_prefix
+            else self.problem.map_finalize_map_vjp
+        )
         assert region is not None
-        gradients = self._allocate(region, region.results, device, zero=True)
+        grad_results = tuple(
+            (name, idx)
+            for name, idx in region.results
+            if name.startswith("partial_grad_input.")
+        )
+        gradients = self._allocate(region, grad_results, device, zero=True)
         destinations = tuple(dict.fromkeys(dict(op.attributes)["destination"]
                              for op in (*finalize.loop.body, *finalize.commits)
                              if op.op in {"store", "atomic_add_relaxed"}))
-        args = tuple(values[b.name] for b in finalize.bindings) + tuple(gradients[name] for name in destinations)
+        args = tuple(values[b.name] for b in finalize.bindings) + tuple(gradients[f"partial_grad_input.{name}"] for name in destinations)
         self._launch(finalize, self.backward_module, args, stream)
         return tuple(gradients.get(f"partial_grad_input.{name}") for name in self.problem.spec.inputs)
 
@@ -158,6 +210,7 @@ def _autograd_function():
 def realize_cutile_candidate(problem, candidate):
     """Bind concrete schedules without emitting source or loading executable code."""
     from dataclasses import replace
+    from cutilereduce.experimental.planning.primitives import FoldMode
     if problem.target.backend != "cutile":
         raise ValueError("cuTile compilation requires a cuTile planning problem")
     candidate = problem.validate_candidate(candidate)
@@ -166,13 +219,31 @@ def realize_cutile_candidate(problem, candidate):
     space = build_schedule_space(problem.program)
     template = next(plan for plan in space.forward if plan.name == candidate.family)
     tiles = {a: p[f"tile.{a}"] for a in (*problem.program.spec.batch_axes, *problem.program.spec.fold_axes)}
-    forward = specialize_cutile_schedule(problem.program, template, sizes, tiles=tiles)
+    partition_count = p.get("partition_count", 1)
+    fold_mode = FoldMode.FULL if p.get("fold_mode") == 1 else None
+    forward = specialize_cutile_schedule(
+        problem.program,
+        template,
+        sizes,
+        tiles=tiles,
+        partition_count=partition_count,
+        mode=fold_mode,
+    )
     backward = None
     if candidate.backward:
         btiles = {a: p.get(f"backward_tile.{a}", t) for a, t in tiles.items()}
+        loop_programs = (
+            partition_count
+            if problem.program.requires_prefix
+            else p.get("loop_programs", 1)
+        )
         backward = specialize_cutile_backward_schedule(
-            problem.program, space.backward[0], sizes, loop_axis=candidate.loop_axis or problem.program.spec.fold_axes[0],
-            tiles=btiles, loop_programs=p.get("loop_programs", 1),
+            problem.program,
+            space.backward[0],
+            sizes,
+            loop_axis=candidate.loop_axis or problem.program.spec.fold_axes[0],
+            tiles=btiles,
+            loop_programs=loop_programs,
         )
         # Embed has its own batch tiling; it does not traverse the fold axis.
         embed, finalize = backward.implementation.stages
@@ -183,6 +254,11 @@ def realize_cutile_candidate(problem, candidate):
                         parallel_axes=tuple(ScheduledAxis(a, t, sizes[a]) for a, t in etiles.items()),
                         partitions=tuple(AxisPartition(a, sizes[a], t, math.ceil(sizes[a] / t)) for a, t in etiles.items()))
         backward = replace(backward, implementation=replace(backward.implementation, stages=(embed, finalize)))
+    existing_buffers = tuple(
+        b
+        for b in forward.implementation.buffers
+        if b.name != "checkpoint_execution" or candidate.backward
+    )
     if candidate.backward:
         from cutilereduce.experimental.planning.ssa import TiledBuffer
         from cutilereduce.experimental.ir.core import TensorSignature
@@ -190,7 +266,11 @@ def realize_cutile_candidate(problem, candidate):
             (name, TensorSignature(problem.program.map_fold.nodes[node].axes,
                                    problem.program.map_fold.nodes[node].dtype))
             for name, node in problem.program.map_fold.results))
-        forward = replace(forward, implementation=replace(forward.implementation, buffers=(saved,)))
+        existing_buffers = (*existing_buffers, saved)
+    forward = replace(
+        forward,
+        implementation=replace(forward.implementation, buffers=existing_buffers),
+    )
     return forward, backward
 
 
@@ -211,7 +291,15 @@ def compile_cutile_realization(program, sizes, forward, backward=None):
     save_execution = any(buffer.name == "saved_execution" for buffer in forward.implementation.buffers)
     if save_execution != (backward is not None):
         raise ValueError("saved execution buffers do not match backward realization")
-    source = emit_cutile_source(forward, save_execution=save_execution)
+    save_checkpoints = (
+        any(buffer.name == "checkpoint_execution" for buffer in forward.implementation.buffers)
+        and save_execution
+    )
+    source = emit_cutile_source(
+        forward,
+        save_execution=save_execution,
+        save_checkpoints=save_checkpoints,
+    )
     fmodule = _load_source(source, directory.name, "_forward")
     bmodule = _load_source(backward_source, directory.name, "_backward") if backward_source else None
     # cuTile may inspect source lazily; cached modules must retain their files.

@@ -19,10 +19,10 @@ from typing import Any, TYPE_CHECKING
 from cutilereduce.core import symbolic as sym
 from cutilereduce.experimental.compiler.operator import FoldProgram
 from cutilereduce.experimental.ir.cost import (
-    DTYPE_BYTES, OperationCost, RegionCost, analyze_region, bind, elements, product,
+    DTYPE_BYTES, OperationCost, RegionCost, analyze_region, bind, product,
 )
 from cutilereduce.experimental.planning.templates import build_schedule_space
-from cutilereduce.experimental.planning.accounting import ExecutionScope, ScheduleDomain, ceildiv
+from cutilereduce.experimental.planning.accounting import ScheduleDomain
 
 
 if TYPE_CHECKING:
@@ -388,7 +388,19 @@ class PlanningProblem:
         return axis, loop_axis, p
 
     def estimate(self, family="online", *, parameters=None, backward=False, loop_axis=None, _template=False):
-        """Return symbolic costs, accepting partial shape and parameter bindings."""
+        """Return symbolic costs via canonical PrimitivePlan, accepting partial bindings."""
+        from .execution_cost import analyze_primitive_plan
+        from .primitives import (
+            FoldMode,
+            FoldStage,
+            MapFoldStage,
+            MapScanStage,
+            MapStage,
+            PrimitivePlan,
+            ScanStage,
+        )
+        from .scheduled import ScheduledAxis
+
         axis, loop_axis, p = self._validate_schedule(family, parameters, backward, loop_axis)
         required = {f"tile.{a}" for a in (*self.program.spec.batch_axes, axis)}
         if family.startswith("partial"):
@@ -400,158 +412,79 @@ class PlanningProblem:
             if result.cost is None:
                 raise NotImplementedError("; ".join(result.rejection_reasons))
             return result.cost
+
         n = {a: sym.Symbol(a) for a in self.program.spec.axes}
         n.update(self.sizes)
         tiles = {a: sym.Min(n[a], p.get(f"tile.{a}", sym.Symbol(f"tile.{a}")))
                  for a in (*self.program.spec.batch_axes, axis)}
-        extent = n | tiles
-        owners = product(ceildiv(n[a], tiles[a]) for a in self.program.spec.batch_axes)
+        is_partitioned = family.startswith("partial")
         partitions = (p.get("partition_count", sym.Symbol("partition_count"))
-                      if family.startswith("partial") else 1)
-        chunks = ceildiv(ceildiv(n[axis], partitions), tiles[axis])
-        stages = []
-        target = self.target
+                      if is_partitioned else 1)
+        batch_axes = tuple(ScheduledAxis(a, tiles[a], n[a]) for a in self.program.spec.batch_axes)
+        fold_axis = ScheduledAxis(axis, tiles[axis], n[axis])
+        mode = FoldMode.INTRA_TREE if family == "fused_tree" else FoldMode.ONLINE
+        fuse_epilogue = self.target.fuse_online_projection and not is_partitioned
+        epilogue = "project_output" if fuse_epilogue else None
 
-        def timed(name, direction, work, reads=0, writes=0, atomics=0,
-                  resident=0, allocated=0, tasks=1, steps=1, invocations=(), domain=None):
-            stage = estimate_execution_stage(target, name, direction, work, reads, writes, atomics,
-                                             resident, allocated, tasks, steps, invocations, domain)
-            stages.append(stage)
-            return stage
-
-        def region(name, dims):
-            return self.bound_region(name, dims)
-
-        def bytes_of(name, dims, result=True):
-            cost = region(name, dims)
-            return sum(v for _, v in (cost.result_bytes if result else cost.argument_bytes))
-
-        online = family != "fused_tree"
-        local = region("map_fold_combine" if online else "map_fold", extent)
-        calls = owners * partitions * chunks
-        carrier_local = bytes_of("map_fold", extent)
-        forward_domain = ScheduleDomain.from_maps(
-            n, tiles=tiles,
-            owners={**{a: ceildiv(n[a], tiles[a]) for a in self.program.spec.batch_axes}, axis: partitions},
-            iteration_axes=(*self.program.spec.batch_axes, axis), loop_axes=(axis,),
-            scope=ExecutionScope("forward_owner"),
-        )
-        input_uses = {name: forward_domain.buffer(value) for name, value in self.facts["map_fold"].arguments}
-        inputs = {name: use.tile_bytes for name, use in input_uses.items()}
-        reads = sum(use.padded_accessed_bytes for use in input_uses.values())
-        global_carrier = bytes_of("map_fold", n)
-        partials = global_carrier * partitions if family.startswith("partial") else 0
-        tree_scratch = global_carrier * chunks if family == "fused_tree" else 0
-        work = local.work.scale(calls)
-        forward_invocations = [RegionInvocation("map_fold_combine" if online else "map_fold", local, calls,
-                                                owners * partitions * (chunks if not online else 1))]
-        if not online:
-            combine_count = owners * sym.SaturateSub(chunks, 1)
-            combine_cost = region("execution_combine", extent)
-            work += combine_cost.work.scale(combine_count)
-            forward_invocations.append(RegionInvocation("execution_combine", combine_cost, combine_count, owners))
-        tasks = owners * partitions * (chunks if not online else 1)
-        timed("map_fold", "forward", work, reads, partials or global_carrier,
-              resident=local.live_bytes_upper_bound + sum(inputs.values()) + 2 * carrier_local,
-              allocated=partials or global_carrier, tasks=tasks, steps=chunks if online else 1,
-              invocations=tuple(forward_invocations), domain=forward_domain)
-        checkpoints = 0
-        if family.startswith("partial"):
-            checkpoints = global_carrier * partitions if self.program.requires_prefix and backward else 0
-            timed("scan_partials" if checkpoints else "combine_partials", "forward",
-                  region("execution_combine", n).work.scale(sym.SaturateSub(partitions, 1)),
-                  partials, global_carrier + checkpoints,
-                  resident=region("execution_combine", extent).live_bytes_upper_bound + 2 * carrier_local,
-                  allocated=global_carrier + checkpoints, tasks=owners, steps=partitions,
-                  invocations=(RegionInvocation("execution_combine", region("execution_combine", n),
-                                                 sym.SaturateSub(partitions, 1), owners),))
-        output_bytes = bytes_of("project_output", n)
-        project = region("project_output", extent)
-        timed("project_output", "forward", project.work.scale(owners), global_carrier,
-              output_bytes, resident=project.live_bytes_upper_bound + carrier_local,
-              allocated=output_bytes, tasks=owners,
-              invocations=(RegionInvocation("project_output", project, owners, owners),),
-              domain=ScheduleDomain.from_maps(n, tiles=tiles,
-                  owners={a: ceildiv(n[a], tiles[a]) for a in self.program.spec.batch_axes},
-                  iteration_axes=self.program.spec.batch_axes, scope=ExecutionScope("project_owner")))
-        saved = global_carrier + checkpoints if backward else 0
-        auxiliary = sym.Max(partials + global_carrier + checkpoints,
-                            tree_scratch + global_carrier)
-        if target.fuse_online_projection:
-            # The online emitter fuses projection and keeps E in registers.
-            # Only training stores a global carrier for the later embed launch.
-            first, projection = stages
-            stages.clear()
-            timed("map_fold_online", "forward", first.work + projection.work,
-                  first.read_bytes, output_bytes + saved,
-                  resident=sym.Max(first.resident_bytes_upper_bound,
-                                   projection.resident_bytes_upper_bound),
-                  allocated=output_bytes + saved, tasks=first.parallel_tasks,
-                  steps=first.serial_steps, domain=forward_domain)
-            auxiliary = saved
-        if backward:
-            bextent = n | {a: sym.Min(n[a], p.get(f"backward_tile.{a}", tiles[a])) for a in tiles}
-            eextent = (n if target.embed_full_extent else
-                       n | {a: sym.Min(n[a], p.get(f"embed_tile.{a}", tiles[a])) for a in self.program.spec.batch_axes})
-            embed_tasks = 1 if target.embed_full_extent else product(ceildiv(n[a], eextent[a]) for a in self.program.spec.batch_axes)
-            embed = region("embed_output_vjp", eextent)
-            accumulator = bytes_of("embed_output_vjp", n)
-            timed("embed_output_vjp", "backward", embed.work.scale(embed_tasks),
-                  sum(v for _, v in embed.argument_bytes) * embed_tasks, accumulator,
-                  resident=embed.live_bytes_upper_bound + sum(v for _, v in embed.argument_bytes),
-                  allocated=accumulator, tasks=embed_tasks,
-                  invocations=(RegionInvocation("embed_output_vjp", embed, embed_tasks, embed_tasks),),
-                  domain=ScheduleDomain.from_maps(n, tiles=eextent,
-                      owners={a: ceildiv(n[a], eextent[a]) for a in self.program.spec.batch_axes},
-                      iteration_axes=self.program.spec.batch_axes, scope=ExecutionScope("embed_owner")))
-            if self.program.requires_prefix:
-                loop_programs = partitions
-            else:
-                loop_programs = p.get("loop_programs", 1)
-            grid_axes = tuple(a for a in tiles if a != loop_axis)
-            grid = {a: ceildiv(n[a], bextent[a]) for a in grid_axes}
-            programs = product(grid.values()) * loop_programs
-            steps = ceildiv(ceildiv(n[loop_axis], bextent[loop_axis]), loop_programs)
-            name = ("map_finalize_map_vjp_accumulate" if self.program.requires_prefix else "map_finalize_map_vjp")
-            final = region(name, bextent)
-            backward_domain = ScheduleDomain.from_maps(
-                n, tiles={a: bextent[a] for a in tiles},
-                owners=grid | {loop_axis: loop_programs},
-                iteration_axes=(*self.program.spec.batch_axes, axis), loop_axes=(loop_axis,),
-                scope=ExecutionScope("backward_owner"),
+        stages = [
+            MapFoldStage(
+                name="map_fold_online" if epilogue is not None else "map_fold",
+                region="map_fold" if mode is FoldMode.INTRA_TREE else "map_fold_combine",
+                batch_axes=batch_axes,
+                fold_axis=fold_axis,
+                mode=mode,
+                partitions=partitions,
+                partitioned=is_partitioned,
+                epilogue_region=epilogue,
+                save_carrier=(backward and not is_partitioned) or epilogue is None,
+                direction="forward",
             )
-            backward_facts = self.facts[name]
-            read = sum(backward_domain.buffer(value).padded_accessed_bytes
-                       for _, value in backward_facts.arguments)
-            writes = atomics = persistent = 0
-            for arg, value in backward_facts.results:
-                if not arg.startswith("partial_grad_input."):
-                    continue
-                use = backward_domain.buffer(value)
-                size = use.tile_bytes
-                multiplicity = programs * (steps if use.streamed else 1)
-                ownership = use.ownership
-                if use.persistent:
-                    persistent += size
-                # The accounting requires a reduction. This initial executor
-                # realizes unresolved inter-owner reductions as atomic adds.
-                if isinstance(ownership.owners_per_target, (int, float)) and ownership.owners_per_target == 1:
-                    writes += size * multiplicity
-                else:
-                    atomics += size * multiplicity
-            work = final.work.scale(programs * steps)
-            work += OperationCost(arithmetic=(persistent / 4) * programs * steps)
-            gradients = sum(elements(spec.axes, n) * DTYPE_BYTES[spec.dtype]
-                            for spec in self.program.spec.inputs.values() if spec.differentiable)
-            timed("map_finalize_map_vjp", "backward", work, read, writes, atomics,
-                  resident=final.live_bytes_upper_bound + persistent + sum(v for _, v in final.argument_bytes),
-                  allocated=gradients, tasks=programs, steps=steps,
-                  invocations=(RegionInvocation(name, final, programs * steps, programs),),
-                  domain=backward_domain)
-            auxiliary = sym.Max(auxiliary, saved + accumulator)
-        return ScheduleCost(tuple(stages), auxiliary, saved,
-                            "CPU realization-aware heuristic" if target.stage_estimator else
-                            "padded dense upper bounds; heuristic roofline timing; no cache model")
+        ]
+        if is_partitioned:
+            if self.program.requires_prefix and backward:
+                stages.append(ScanStage("scan_partials", "execution_combine", batch_axes, fold_axis, partitions, save_checkpoints=True))
+            else:
+                stages.append(FoldStage("combine_partials", "execution_combine", batch_axes, fold_axis, partitions))
+        if epilogue is None:
+            stages.append(
+                MapStage(
+                    name="project_output",
+                    region="project_output",
+                    axes=batch_axes,
+                    direction="forward",
+                    scope_name="project_owner",
+                    context_tiles=tuple((a, tiles[a]) for a in (*self.program.spec.batch_axes, axis)),
+                    reads_carrier=True,
+                )
+            )
+        if backward:
+            e_axes = tuple(
+                ScheduledAxis(
+                    a,
+                    n[a] if self.target.embed_full_extent else sym.Min(n[a], p.get(f"embed_tile.{a}", tiles[a])),
+                    n[a],
+                )
+                for a in self.program.spec.batch_axes
+            )
+            stages.append(MapStage("embed_output_vjp", "embed_output_vjp", e_axes, direction="backward", scope_name="embed_owner"))
+            btiles = {a: sym.Min(n[a], p.get(f"backward_tile.{a}", tiles[a])) for a in tiles}
+            b_batch = tuple(ScheduledAxis(a, btiles[a], n[a]) for a in tiles if a != loop_axis)
+            b_loop = ScheduledAxis(loop_axis, btiles[loop_axis], n[loop_axis])
+            loop_programs = partitions if self.program.requires_prefix else p.get("loop_programs", 1)
+            if self.program.requires_prefix:
+                stages.append(MapScanStage("map_finalize_map_vjp", "map_finalize_map_vjp_accumulate", b_batch, b_loop, partitions=loop_programs))
+            else:
+                stages.append(MapFoldStage("map_finalize_map_vjp", "map_finalize_map_vjp", b_batch, b_loop, mode=FoldMode.ONLINE, partitions=loop_programs, direction="backward"))
+
+        convention = (
+            "CPU realization-aware heuristic"
+            if self.target.stage_estimator
+            else "padded dense upper bounds; heuristic roofline timing; no cache model"
+        )
+        return analyze_primitive_plan(
+            self,
+            PrimitivePlan(tuple(stages), tuple(n.items()), convention=convention),
+        )
 
     def canonical_candidate(self, candidate: ScheduleCandidate) -> ScheduleCandidate:
         """Normalize equivalent defaults before costing, compiling or comparing."""

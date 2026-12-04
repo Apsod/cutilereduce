@@ -33,7 +33,7 @@ def assembled_candidate(stages):
         "partition_count" in p
         and final is not None
         and any(
-            a.name == "execution" and "checkpoints" in repr(a.representation)
+            a.name == "execution" and a.requires_checkpoints
             for a in final.requires
         )
     ):

@@ -7,17 +7,32 @@ import json
 
 from cutilereduce.core.measure import Measure
 from cutilereduce.experimental.planning.accounting import ExecutionScope, ScheduleDomain
-from cutilereduce.experimental import FoldMaps, FoldOperator, FoldSpec, LogWeightedSum, StructuredValue, TensorSpec
+from cutilereduce.experimental import FoldSpec, LogWeightedSum, TensorSpec, fold
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.ir import contract
 
 
 def main():
     sizes = {"h": 4, "l": 12, "g": 3, "r": 10, "dqk": 8, "dv": 6}
-    spec = FoldSpec({"q": TensorSpec(("h", "l", "g", "dqk")),
-                     "k": TensorSpec(("h", "r", "dqk")),
-                     "v": TensorSpec(("h", "r", "dv"))}, ("h", "l", "g"), ("r",))
-    def factor(ctx, x):
-        return StructuredValue({"log_weight": ctx.contract(x["q"], x["k"], over=("dqk",)), "value": x["v"]})
-    program = FoldOperator(spec, LogWeightedSum(("dv",)), FoldMaps(factor)).lower()
+    spec = FoldSpec(
+        {
+            "q": TensorSpec(("h", "l", "g", "dqk")),
+            "k": TensorSpec(("h", "r", "dqk")),
+            "v": TensorSpec(("h", "r", "dv")),
+        },
+        ("h", "l", "g"),
+        ("r",),
+        inner_axes=("dqk", "dv"),
+    )
+
+    @fold(spec=spec, algebra=LogWeightedSum())
+    def op(x):
+        return LWSFactor(
+            log_weight=contract(x["q"], x["k"], over=("dqk",)),
+            value=x["v"],
+        )
+
+    program = op.lower()
     facts = program.region_facts["map_fold"]
     reports = []
     for label, tiles in (("head_tile", {"h": 2, "l": 2, "g": 1, "r": 5}),

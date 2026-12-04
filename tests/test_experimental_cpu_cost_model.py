@@ -3,7 +3,9 @@
 from dataclasses import replace
 
 from cutilereduce.experimental.backends.cpu.schedule import CpuTarget
-from cutilereduce.experimental import FoldMaps, FoldOperator, FoldSpec, LogWeightedSum, StructuredValue, TensorSignature, TensorSpec
+from cutilereduce.experimental import FoldSpec, LogWeightedSum, TensorSignature, TensorSpec, fold
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.ir import contract
 from cutilereduce.experimental.planning.analysis import PlanningProblem
 from cutilereduce.experimental.ir.core import TensorRegionBuilder
 from cutilereduce.experimental.backends.cpu.analysis import analyze_cpu_region
@@ -45,12 +47,17 @@ def test_cpu_costs_remain_symbolic_and_bind_like_direct_analysis():
 
 
 def _attention():
-    spec = FoldSpec({"q": TensorSpec(("l", "d")), "k": TensorSpec(("r", "d")),
-                     "v": TensorSpec(("r", "v"))}, ("l",), ("r",))
-    def factor(ctx, x):
-        return StructuredValue({"log_weight": ctx.contract(x["q"], x["k"], over=("d",)), "value": x["v"]})
-    return FoldOperator(spec, LogWeightedSum(("v",)),
-                        FoldMaps(factor, lambda ctx, x: StructuredValue({"out": x["value"]}))).lower()
+    spec = FoldSpec(
+        {"q": TensorSpec(("l", "d")), "k": TensorSpec(("r", "d")), "v": TensorSpec(("r", "v"))},
+        ("l",),
+        ("r",),
+    )
+
+    @fold(spec=spec, algebra=LogWeightedSum(), read=lambda s: {"out": s.value})
+    def op(x):
+        return LWSFactor(log_weight=contract(x["q"], x["k"], over=("d",)), value=x["v"])
+
+    return op.lower()
 
 
 def test_cache_is_a_soft_ranking_signal_and_is_reported():
@@ -103,7 +110,7 @@ def test_candidate_compilation_keeps_analyzed_program_and_realizations(monkeypat
     from cutilereduce.experimental.planning.analysis import ScheduleCandidate
     from cutilereduce.experimental.backends.cpu.tuning import compile_cpu_candidate
     from cutilereduce.experimental.backends.cpu import runtime
-    from cutilereduce.experimental.backends.cpu.codegen import emit_cpp_source
+    from cutilereduce.experimental.backends.cpu.codegen import CpuEmitContext, emit_cpp_source
     program = _attention()
     hardware = CpuTarget("explicit", 1, 32, 64)
     problem = PlanningProblem(program, cpu_analytical_target(hardware),
@@ -114,13 +121,19 @@ def test_candidate_compilation_keeps_analyzed_program_and_realizations(monkeypat
     analyzed = registry.realize(program.map_fold)
     received = {}
 
-    def compile_stub(operator, sizes, **kwargs):
-        received.update(kwargs)
-        return emit_cpp_source(kwargs["_program"], sizes, backward=False,
-                               region_realizations=kwargs["_region_realizations"])
-    monkeypatch.setattr(runtime, "compile_cpu", compile_stub)
+    def compile_stub(implementation, *, emit_forward=True):
+        received["program"] = implementation.backend_program.program
+        received["region_provider"] = implementation.metadata.region_provider
+        return emit_cpp_source(
+            implementation.backend_program.program,
+            dict(implementation.backend_program.sizes),
+            backward=False,
+            emit_context=CpuEmitContext(implementation.metadata.region_provider),
+        )
+
+    monkeypatch.setattr(runtime, "compile_cpu_implementation", compile_stub)
     source = compile_cpu_candidate(None, problem, candidate, target=hardware)
     assert "PYBIND11_MODULE" in source
-    assert received["_program"] is program
-    assert received["_region_realizations"] is registry
+    assert received["program"] is program
+    assert received["region_provider"] is registry
     assert registry.realize(program.map_fold) is analyzed

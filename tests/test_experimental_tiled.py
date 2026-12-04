@@ -4,14 +4,39 @@ import math
 import pytest
 import torch
 
-from cutilereduce.experimental.planning.ssa import AxisPartition, TiledStage
-from cutilereduce.experimental import ContractionPrecision, FoldMaps, FoldFactor, FoldOperator, FoldSpec, LogWeightedSum, LogSumExp, Add, AffineLWS, Product, StructuredValue, TensorSpec
-from cutilereduce.experimental.backends.reference import execute_tiled_fold_cpu, execute_tiled_backward_cpu
-from cutilereduce.experimental.backends.cutile.codegen import emit_cutile_backward_source, emit_cutile_source
+from cutilereduce.experimental import (
+    Add,
+    AffineLWS,
+    FoldFactor,
+    FoldMaps,
+    FoldOperator,
+    FoldSpec,
+    LogSumExp,
+    LogWeightedSum,
+    PrecisionPolicy,
+    Product,
+    TensorSpec,
+)
+from cutilereduce.experimental.algebra.add import ScalarRecord
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.backends.cutile.backend import _cutile_primitive_plan
+from cutilereduce.experimental.backends.cutile.codegen import (
+    emit_cutile_backward_source,
+    emit_cutile_source,
+)
+from cutilereduce.experimental.backends.cutile.schedule import (
+    specialize_cutile_backward_schedule,
+    specialize_cutile_schedule,
+)
+from cutilereduce.experimental.backends.reference import execute_primitive_plan
+from cutilereduce.experimental.ir import axis_index, contract, where
 from cutilereduce.experimental.ir.passes import discover_tile_mask
-from cutilereduce.experimental.planning.tiled import format_tiled_fold
+from cutilereduce.experimental.planning.ssa import (
+    AxisPartition,
+    TiledStage,
+    format_tiled_stage,
+)
 from cutilereduce.experimental.planning.templates import build_schedule_space
-from cutilereduce.experimental.backends.cutile.schedule import specialize_cutile_schedule, specialize_cutile_backward_schedule
 
 
 def _specialize_forward(program, sizes, tiles):
@@ -19,7 +44,7 @@ def _specialize_forward(program, sizes, tiles):
     return specialize_cutile_schedule(program, template, sizes, tiles=tiles)
 
 
-def test_cpu_mock_executes_single_owner_tiled_attention_fold():
+def test_cpu_reference_executes_single_owner_tiled_attention_fold():
     sizes = {"h": 1, "l": 5, "g": 1, "r": 7, "dqk": 4, "dv": 3}
     spec = FoldSpec(
         inputs={
@@ -31,24 +56,16 @@ def test_cpu_mock_executes_single_owner_tiled_attention_fold():
         fold_axes=("r",),
     )
 
-    def to_factor(ctx, inputs):
-        return StructuredValue(
-            {
-                "log_weight": ctx.contract(
-                    inputs["query"], inputs["key"], over=("dqk",)
-                ),
-                "value": inputs["value"],
-            }
+    def to_factor(inputs):
+        return LWSFactor(
+            log_weight=contract(inputs["query"], inputs["key"], over=("dqk",)),
+            value=inputs["value"],
         )
-
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
 
     problem = FoldOperator(
         spec,
         LogWeightedSum(("dv",)),
-        FoldMaps(to_factor, to_output),
+        FoldMaps(to_factor, lambda semantic: semantic.value),
     ).lower(backward=False)
     specialized = _specialize_forward(problem, sizes, {"l": 2, "r": 3})
     schedule = specialized.implementation.stages[0]
@@ -68,15 +85,16 @@ def test_cpu_mock_executes_single_owner_tiled_attention_fold():
         "value": torch.randn(1, 7, 3),
     }
 
-    actual = execute_tiled_fold_cpu(problem, schedule, inputs)["value"]
+    plan = _cutile_primitive_plan(problem, specialized, None)
+    actual = execute_primitive_plan(problem, plan, inputs)["value"]
     scores = torch.einsum("hlgd,hrd->hlgr", inputs["query"], inputs["key"])
     expected = torch.einsum("hlgr,hrv->hlgv", scores.softmax(-1), inputs["value"])
 
     torch.testing.assert_close(actual, expected)
-    formatted = format_tiled_fold(schedule)
-    assert "parallel owners" in formatted
-    assert "serial fold (r[tile=3, programs=1])" in formatted
-    assert "@map_fold_combine" in formatted
+    formatted = format_tiled_stage(schedule)
+    assert "tiled_stage single_owner_tiled_fold" in formatted
+    assert "serial r[tile=3, within=owned_partition]" in formatted
+    assert "region=map_fold_combine" in formatted
 
     source = emit_cutile_source(specialized)
     assert "@ct.kernel" in source
@@ -111,25 +129,24 @@ def test_cutile_source_honors_bfloat16_contraction_contract():
         fold_axes=("r",),
     )
 
-    def to_factor(ctx, inputs):
-        return StructuredValue(
-            {
-                "log_weight": ctx.contract(
-                    inputs["query"], inputs["key"], over=("dqk",), dtype="float32"
-                ),
-                "value": ctx.cast(inputs["value"], "float32"),
-            }
+    def to_factor(inputs):
+        return LWSFactor(
+            log_weight=contract(
+                inputs["query"], inputs["key"], over=("dqk",), dtype="float32"
+            ),
+            value=inputs["value"].cast("float32"),
         )
 
-    precision = ContractionPrecision(
-        operand_dtype="bfloat16",
-        accumulator_dtype="float32",
-        allow_operand_rounding=True,
+    precision = PrecisionPolicy(
+        matmul_operand_dtype="bfloat16",
+        matmul_accumulator_dtype="float32",
+        allow_matmul_rounding=True,
     )
     program = FoldOperator(
         spec,
-        LogWeightedSum(("dv",), contraction_precision=precision),
+        LogWeightedSum(("dv",)),
         FoldMaps(to_factor),
+        precision=precision,
     ).lower(backward=False)
     source = emit_cutile_source(_specialize_forward(program, sizes, {"l": 4, "r": 4}))
 
@@ -138,7 +155,9 @@ def test_cutile_source_honors_bfloat16_contraction_contract():
     assert "ct.exp2(" in numerator
     assert "ct.mma(" in numerator
     assert "ct.permute(value" not in numerator
-    contracted = [node for node in program.map_fold_combine.nodes if node.op == "contract_accumulate"]
+    contracted = [
+        node for node in program.map_fold_combine.nodes if node.op == "contract_accumulate"
+    ]
     assert len(contracted) == 1
     assert contracted[0].dtype == "float32"
 
@@ -158,29 +177,24 @@ def test_generated_cutile_attention_forward_gpu(tmp_path):
         fold_axes=("r",),
     )
 
-    def to_factor(ctx, inputs):
-        return StructuredValue(
-            {
-                "log_weight": ctx.contract(
-                    inputs["query"], inputs["key"], over=("dqk",), dtype="float32"
-                ),
-                "value": ctx.cast(inputs["value"], "float32"),
-            }
+    def to_factor(inputs):
+        return LWSFactor(
+            log_weight=contract(
+                inputs["query"], inputs["key"], over=("dqk",), dtype="float32"
+            ),
+            value=inputs["value"].cast("float32"),
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
-
-    tensor_core_bf16 = ContractionPrecision(
-        operand_dtype="bfloat16",
-        accumulator_dtype="float32",
-        allow_operand_rounding=True,
+    precision = PrecisionPolicy(
+        matmul_operand_dtype="bfloat16",
+        matmul_accumulator_dtype="float32",
+        allow_matmul_rounding=True,
     )
     program = FoldOperator(
         spec,
-        LogWeightedSum(("dv",), contraction_precision=tensor_core_bf16),
-        FoldMaps(to_factor, to_output),
+        LogWeightedSum(("dv",)),
+        FoldMaps(to_factor, lambda semantic: semantic.value),
+        precision=precision,
     ).lower(backward=False)
     specialized = _specialize_forward(program, sizes, {"l": 4, "r": 4})
     path = tmp_path / "generated_attention.py"
@@ -209,7 +223,9 @@ def test_generated_cutile_attention_forward_gpu(tmp_path):
     )
     expected = torch.einsum(
         "hlgr,hrv->hlgv",
-        torch.einsum("hlgd,hrd->hlgr", inputs["query"].float(), inputs["key"].float()).softmax(-1),
+        torch.einsum(
+            "hlgd,hrd->hlgr", inputs["query"].float(), inputs["key"].float()
+        ).softmax(-1),
         inputs["value"].float(),
     )
     torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
@@ -247,20 +263,16 @@ def test_factor_mask_uses_logical_indices_and_kills_masked_interactions():
         fold_axes=("r",),
     )
 
-    def to_factor(ctx, inputs):
-        logits = ctx.contract(inputs["query"], inputs["key"], over=("d",))
-        causal = ctx.compare("less_equal", ctx.axis_index("r"), ctx.axis_index("l"))
+    def to_factor(inputs):
+        logits = contract(inputs["query"], inputs["key"], over=("d",))
+        causal = axis_index("r") <= axis_index("l")
         return FoldFactor(
-            StructuredValue({"log_weight": logits, "value": inputs["value"]}),
+            LWSFactor(log_weight=logits, value=inputs["value"]),
             where=causal,
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
-
     problem = FoldOperator(
-        spec, LogWeightedSum(("d",)), FoldMaps(to_factor, to_output)
+        spec, LogWeightedSum(("d",)), FoldMaps(to_factor, lambda s: s.value)
     ).lower(backward=False)
     mask = discover_tile_mask(problem.map_fold)
     assert mask is not None
@@ -270,13 +282,13 @@ def test_factor_mask_uses_logical_indices_and_kills_masked_interactions():
         "l",
     )
     specialized = _specialize_forward(problem, sizes, {"l": 2, "r": 4})
-    stage = specialized.implementation.stages[0]
     inputs = {
         "query": torch.randn(6, 4),
         "key": torch.randn(6, 4),
         "value": torch.randn(6, 4),
     }
-    actual = execute_tiled_fold_cpu(problem, stage, inputs)["value"]
+    plan = _cutile_primitive_plan(problem, specialized, None)
+    actual = execute_primitive_plan(problem, plan, inputs)["value"]
     logits = inputs["query"] @ inputs["key"].T
     causal = torch.arange(6)[None, :] <= torch.arange(6)[:, None]
     expected = (
@@ -302,43 +314,31 @@ def test_all_masked_lws_is_identity_and_has_zero_input_cotangents():
         fold_axes=("r",),
     )
 
-    def to_factor(ctx, inputs):
+    def to_factor(inputs):
         return FoldFactor(
-            StructuredValue({"log_weight": inputs["logits"], "value": inputs["value"]}),
-            where=ctx.compare("equal", ctx.axis_index("r"), -1),
+            LWSFactor(log_weight=inputs["logits"], value=inputs["value"]),
+            where=axis_index("r") == -1,
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
-
     problem = FoldOperator(
-        spec, LogWeightedSum(("d",)), FoldMaps(to_factor, to_output)
+        spec, LogWeightedSum(("d",)), FoldMaps(to_factor, lambda s: s.value)
     ).lower()
     specialized = _specialize_forward(problem, sizes, {"b": 2, "r": 2})
-    stage = specialized.implementation.stages[0]
     inputs = {
         "logits": torch.randn(2, 4),
         "value": torch.randn(4, 3),
     }
-    output = execute_tiled_fold_cpu(problem, stage, inputs)["value"]
-    assert torch.equal(output, torch.zeros_like(output))
-    assert torch.isfinite(output).all()
-
     backward_template = build_schedule_space(problem).backward[0]
     backward = specialize_cutile_backward_schedule(
         problem, backward_template, sizes, loop_axis="r", tiles={"b": 2, "r": 2}
-    ).implementation
-    gradients = execute_tiled_backward_cpu(
-        problem,
-        backward,
-        inputs,
-        {
-            "maximum": torch.full((2,), float("-inf")),
-            "normalizer": torch.zeros(2),
-            "numerator": torch.zeros(2, 3),
-        },
-        {"value": torch.randn(2, 3)},
+    )
+    plan = _cutile_primitive_plan(problem, specialized, backward)
+    output = execute_primitive_plan(problem, plan, inputs)["value"]
+    assert torch.equal(output, torch.zeros_like(output))
+    assert torch.isfinite(output).all()
+
+    gradients = execute_primitive_plan(
+        problem, plan, inputs, grad_output={"value": torch.randn(2, 3)}
     )
     assert torch.equal(gradients["logits"], torch.zeros_like(inputs["logits"]))
     assert torch.equal(gradients["value"], torch.zeros_like(inputs["value"]))
@@ -352,22 +352,16 @@ def test_unmasked_add_identity_value_still_receives_gradient():
         fold_axes=("f",),
     )
 
-    def to_factor(ctx, inputs):
-        del ctx
-        return StructuredValue({"value": inputs["x"]})
-
-    problem = FoldOperator(spec, Add(), FoldMaps(to_factor)).lower()
+    problem = FoldOperator(spec, Add(), FoldMaps(lambda inputs: inputs["x"])).lower()
+    forward = _specialize_forward(problem, sizes, {"b": 2, "f": 2})
     backward_template = build_schedule_space(problem).backward[0]
-    plan = specialize_cutile_backward_schedule(
+    backward = specialize_cutile_backward_schedule(
         problem, backward_template, sizes, loop_axis="f", tiles={"b": 2, "f": 2}
-    ).implementation
+    )
+    plan = _cutile_primitive_plan(problem, forward, backward)
     inputs = {"x": torch.zeros(2, 4)}
-    gradients = execute_tiled_backward_cpu(
-        problem,
-        plan,
-        inputs,
-        {"value": torch.zeros(2)},
-        {"value": torch.ones(2)},
+    gradients = execute_primitive_plan(
+        problem, plan, inputs, grad_output={"value": torch.ones(2)}
     )
     assert torch.equal(gradients["x"], torch.ones_like(inputs["x"]))
 
@@ -384,22 +378,14 @@ def test_cutile_backward_emits_embed_local_accumulation_and_relaxed_atomics():
         fold_axes=("r",),
     )
 
-    def to_factor(ctx, inputs):
-        return StructuredValue(
-            {
-                "log_weight": ctx.contract(
-                    inputs["query"], inputs["key"], over=("dqk",)
-                ),
-                "value": inputs["value"],
-            }
+    def to_factor(inputs):
+        return LWSFactor(
+            log_weight=contract(inputs["query"], inputs["key"], over=("dqk",)),
+            value=inputs["value"],
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
-
     problem = FoldOperator(
-        spec, LogWeightedSum(("dv",)), FoldMaps(to_factor, to_output)
+        spec, LogWeightedSum(("dv",)), FoldMaps(to_factor, lambda s: s.value)
     ).lower()
     backward_region = problem.map_finalize_map_vjp
     assert backward_region is not None
@@ -407,6 +393,7 @@ def test_cutile_backward_emits_embed_local_accumulation_and_relaxed_atomics():
         node.op == "contract" and node.axes == ("h", "r", "dv")
         for node in backward_region.nodes
     )
+    forward_specialized = _specialize_forward(problem, sizes, {"l": 32, "r": 32})
     backward_template = build_schedule_space(problem).backward[0]
     backward_specialized = specialize_cutile_backward_schedule(
         problem,
@@ -433,9 +420,12 @@ def test_cutile_backward_emits_embed_local_accumulation_and_relaxed_atomics():
     assert "def embed_output_vjp_region" in source
     assert "def embed_output_vjp(" in source
     assert "def finalize_map_vjp" in source
-    assert source.split("def map_finalize_map_vjp", 1)[1].split(
-        "@ct.kernel", 1
-    )[0].count("ct.mma(") >= 5
+    assert (
+        source.split("def map_finalize_map_vjp", 1)[1]
+        .split("@ct.kernel", 1)[0]
+        .count("ct.mma(")
+        >= 5
+    )
     assert "physical_valid" not in dict(backward_region.arguments)
     assert any(node.op == "domain_valid" for node in backward_region.nodes)
     assert "for local_tile in range(loop_size)" in source
@@ -455,22 +445,15 @@ def test_cutile_backward_emits_embed_local_accumulation_and_relaxed_atomics():
     output = torch.einsum("hlgr,hrv->hlgv", probabilities, value)
     cotangent = torch.randn_like(output)
     output.backward(cotangent)
-    # LWS's execution carrier tracks maxima in log2 coordinates, while the
-    # semantic score used above is in natural-log coordinates.
-    maximum = scores.amax(-1) * math.log2(math.e)
-    weights = torch.exp2(scores * math.log2(math.e) - maximum[..., None])
-    normalizer = weights.sum(-1)
-    numerator = torch.einsum("hlgr,hrv->hlgv", weights, value.detach())
-    actual = execute_tiled_backward_cpu(
+
+    primitive_plan = _cutile_primitive_plan(
+        problem, forward_specialized, backward_specialized
+    )
+    actual = execute_primitive_plan(
         problem,
-        plan,
+        primitive_plan,
         {"query": query.detach(), "key": key.detach(), "value": value.detach()},
-        {
-            "maximum": maximum.detach(),
-            "normalizer": normalizer.detach(),
-            "numerator": numerator.detach(),
-        },
-        {"value": cotangent},
+        grad_output={"value": cotangent},
     )
     torch.testing.assert_close(actual["query"], query.grad, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(actual["key"], key.grad, rtol=1e-4, atol=1e-4)
@@ -490,27 +473,16 @@ def test_cutile_source_preserves_shared_cross_entropy_contraction():
     )
     algebra = Product(normalizer=LogSumExp(), target=Add())
 
-    def to_factor(ctx, inputs):
-        logits = ctx.contract(inputs["context"], inputs["targets"], over=("d",))
-        is_target = ctx.compare("equal", ctx.axis_index("v"), inputs["target"])
+    def to_factor(inputs):
+        logits = contract(inputs["context"], inputs["targets"], over=("d",))
+        is_target = axis_index("v") == inputs["target"]
         return algebra.value(
-            normalizer=StructuredValue({"value": logits}),
-            target=StructuredValue(
-                {
-                    "value": ctx.where(
-                        is_target,
-                        logits,
-                        ctx.full(logits.axes, 0.0),
-                    )
-                }
-            ),
+            normalizer=ScalarRecord(value=logits),
+            target=ScalarRecord(value=where(is_target, logits, 0.0)),
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue(
-            {"loss": semantic["normalizer"]["value"] - semantic["target"]["value"]}
-        )
+    def to_output(semantic):
+        return {"loss": semantic["normalizer"].value - semantic["target"].value}
 
     problem = FoldOperator(spec, algebra, FoldMaps(to_factor, to_output)).lower(
         backward=False
@@ -529,12 +501,15 @@ def test_cutile_source_preserves_shared_cross_entropy_contraction():
         "targets": torch.randn(32, 8),
         "target": torch.randint(0, 32, (16,)),
     }
-    actual = execute_tiled_fold_cpu(problem, stage, inputs)["loss"]
+    plan = _cutile_primitive_plan(problem, specialized, None)
+    actual = execute_primitive_plan(problem, plan, inputs)["loss"]
     logits = inputs["context"] @ inputs["targets"].T
     expected = torch.logsumexp(logits, -1) - logits[torch.arange(16), inputs["target"]]
     torch.testing.assert_close(actual, expected)
 
-    map_fold_source = source.split("def map_fold_combine", 1)[1].split("@ct.function", 1)[0]
+    map_fold_source = source.split("def map_fold_combine", 1)[1].split(
+        "@ct.function", 1
+    )[0]
     assert map_fold_source.count("ct.mma(") >= 1
     assert "ct.max(" in map_fold_source
     assert "ct.sum(" in map_fold_source
@@ -555,28 +530,23 @@ def test_cutile_source_preserves_affine_lws_suffix_scan():
         fold_axes=("r",),
     )
 
-    def to_factor(ctx, inputs):
-        del ctx
+    def to_factor(inputs):
         return algebra.value(
-            acting=StructuredValue({"value": inputs["scale"]}),
-            payload=StructuredValue(
-                {
-                    "log_weight": inputs["log_weight"],
-                    "value": inputs["value"],
-                }
+            acting=ScalarRecord(value=inputs["scale"]),
+            payload=LWSFactor(
+                log_weight=inputs["log_weight"],
+                value=inputs["value"],
             ),
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["payload"]["value"]})
-
-    problem = FoldOperator(spec, algebra, FoldMaps(to_factor, to_output)).lower(
-        backward=False
-    )
+    problem = FoldOperator(
+        spec, algebra, FoldMaps(to_factor, lambda s: s["payload"].value)
+    ).lower(backward=False)
     specialized = _specialize_forward(problem, sizes, {"b": 4, "r": 8})
     source = emit_cutile_source(specialized)
-    map_fold_source = source.split("def map_fold_combine", 1)[1].split("@ct.function", 1)[0]
+    map_fold_source = source.split("def map_fold_combine", 1)[1].split(
+        "@ct.function", 1
+    )[0]
 
     assert "ct.cumsum(" in map_fold_source
     assert "reverse=True" in map_fold_source

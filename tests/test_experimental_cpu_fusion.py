@@ -173,18 +173,22 @@ def test_online_attention_parallel_workers_preserve_custom_autograd():
     from cutilereduce.experimental.backends.cpu.schedule import CpuTarget
     from cutilereduce.experimental.planning.analysis import PlanningProblem, ScheduleCandidate
     from cutilereduce.experimental.backends.cpu.tuning import compile_cpu_candidate, cpu_analytical_target
-    from cutilereduce.experimental import FoldMaps, FoldOperator, FoldSpec, LogWeightedSum, StructuredValue, TensorSpec
+    from cutilereduce.experimental import FoldSpec, LogWeightedSum, TensorSpec, fold
+    from cutilereduce.experimental.algebra.lws import LWSFactor
+    from cutilereduce.experimental.ir import contract
     sizes = {"h": 1, "l": 8, "g": 1, "r": 17, "dqk": 4, "dv": 5}
     spec = FoldSpec({
         "query": TensorSpec(("h", "l", "g", "dqk")),
         "key": TensorSpec(("h", "r", "dqk")),
         "value": TensorSpec(("h", "r", "dv")),
     }, ("h", "l", "g"), ("r",))
-    def factor(ctx, inputs):
-        return StructuredValue({"log_weight": ctx.contract(inputs["query"], inputs["key"], over=("dqk",)),
-                                "value": inputs["value"]})
-    op = FoldOperator(spec, LogWeightedSum(("dv",)),
-                      FoldMaps(factor, lambda ctx, state: StructuredValue({"value": state["value"]})))
+
+    @fold(spec=spec, algebra=LogWeightedSum(), read=lambda state: state.value)
+    def op(inputs):
+        return LWSFactor(
+            log_weight=contract(inputs["query"], inputs["key"], over=("dqk",)),
+            value=inputs["value"],
+        )
     def reference(q, k, v):
         return torch.bmm(torch.bmm(q.squeeze(2), k.transpose(1, 2)).softmax(-1), v).unsqueeze(2)
     target = CpuTarget("parallel_test", 4, 32, 64)

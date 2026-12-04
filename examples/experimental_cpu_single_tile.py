@@ -13,12 +13,20 @@ import torch
 
 from cutilereduce.experimental.planning.scheduled import CommitMode
 from cutilereduce.experimental.backends.cpu.schedule import CpuTarget
-from cutilereduce.experimental import FoldMaps, FoldOperator, FoldSpec, LogWeightedSum, StructuredValue, TensorSpec
+from cutilereduce.experimental import (
+    FoldOperator,
+    FoldSpec,
+    LogWeightedSum,
+    TensorSpec,
+    fold,
+)
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.ir import contract
 from cutilereduce.experimental.planning.analysis import PlanningProblem, ScheduleCandidate
 from cutilereduce.experimental.backends.cpu.tuning import compile_cpu_candidate, cpu_analytical_target
 
 
-def attention_operator():
+def attention_operator() -> FoldOperator:
     spec = FoldSpec(
         inputs={
             "query": TensorSpec(("h", "l", "g", "dqk")),
@@ -27,18 +35,17 @@ def attention_operator():
         },
         batch_axes=("h", "l", "g"),
         fold_axes=("r",),
+        inner_axes=("dqk", "dv"),
     )
 
-    def factor(ctx, inputs):
-        return StructuredValue({
-            "log_weight": ctx.contract(inputs["query"], inputs["key"], over=("dqk",)),
-            "value": inputs["value"],
-        })
+    @fold(spec=spec, algebra=LogWeightedSum(), read=lambda state: state.value)
+    def attention(inputs):
+        return LWSFactor(
+            log_weight=contract(inputs["query"], inputs["key"], over=("dqk",)),
+            value=inputs["value"],
+        )
 
-    return FoldOperator(
-        spec, LogWeightedSum(("dv",)),
-        FoldMaps(factor, lambda ctx, state: StructuredValue({"value": state["value"]})),
-    )
+    return attention
 
 
 def reference(query, key, value):
@@ -115,6 +122,7 @@ def main(argv=None):
         timings[name] = {key: statistics.median(values) * 1e3 for key, values in samples.items()}
         timings[name]["experimental_over_torch"] = timings[name]["experimental"] / timings[name]["torch_eager"]
     result = {"sizes": sizes, "dtype": "float32", "threads": args.threads,
+              "shape_polynomial": str(op.spec.shape_polynomial()),
               "iterations": args.iterations, "schedule": candidate.to_dict(),
               "validation": "outputs and random-cotangent input VJPs passed",
               "atomic_gradients": False, "compile_seconds": compiled.compile_seconds,

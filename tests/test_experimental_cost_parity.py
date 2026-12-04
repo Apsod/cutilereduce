@@ -3,7 +3,8 @@
 import json
 from pathlib import Path
 
-from cutilereduce.experimental import Add, Affine, FoldMaps, FoldOperator, FoldSpec, StructuredValue, TensorSpec
+from cutilereduce.experimental import Add, Affine, FoldMaps, FoldOperator, FoldSpec, TensorSpec
+from cutilereduce.experimental.algebra.add import ScalarRecord
 from cutilereduce.experimental.backends.cpu.schedule import CpuTarget
 from cutilereduce.experimental.planning.analysis import PlanningProblem
 from cutilereduce.experimental.backends.cpu.tuning import cpu_analytical_target
@@ -12,12 +13,12 @@ from examples.experimental_cpu_single_tile import attention_operator
 
 def cases():
     add = FoldOperator(FoldSpec({"x": TensorSpec(("b", "r"))}, ("b",), ("r",)),
-                       Add(), FoldMaps(lambda ctx, x: StructuredValue({"value": x["x"]})))
+                       Add(), FoldMaps(lambda x: x["x"]))
     algebra = Affine(("d",))
     affine = FoldOperator(FoldSpec({"scale": TensorSpec(("b", "r")),
         "value": TensorSpec(("b", "r", "d"))}, ("b",), ("r",)), algebra,
-        FoldMaps(lambda ctx, x: algebra.value(acting=StructuredValue({"value": x["scale"]}),
-                                             payload=StructuredValue({"value": x["value"]}))))
+        FoldMaps(lambda x: algebra.value(acting=ScalarRecord(value=x["scale"]),
+                                         payload=ScalarRecord(value=x["value"]))))
     for family in ("online", "fused_tree", "partial_fold"):
         yield family, add, {"b": 5, "r": 9}, family, {
             "tile.b": 2, "tile.r": 4, "backward_tile.b": 3,

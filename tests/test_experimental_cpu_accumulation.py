@@ -6,7 +6,7 @@ import hashlib
 import pytest
 import torch
 
-from cutilereduce.experimental import Add, FoldMaps, FoldOperator, FoldSpec, StructuredValue, TensorSpec
+from cutilereduce.experimental import Add, FoldMaps, FoldOperator, FoldSpec, TensorSpec
 from cutilereduce.experimental.backends.cpu.schedule import CpuScheduleConfig, CpuStageConfig, CpuTarget, schedule_cpu
 from cutilereduce.experimental.planning.templates import build_schedule_space
 from cutilereduce.experimental.backends.cpu.runtime import compile_cpu
@@ -24,7 +24,7 @@ def test_cpu_online_residency_and_partial_storage(plan_index):
     program = FoldOperator(
         spec,
         Add(),
-        FoldMaps(lambda ctx, inputs: StructuredValue({"value": inputs["x"]})),
+        FoldMaps(lambda inputs: inputs["x"]),
     ).lower(backward=False)
     sizes = {"b": 5, "f": 9}
     scheduled = schedule_cpu(
@@ -159,7 +159,7 @@ def test_online_identity_lifting_with_inner_axes_before_batch_axes():
     operator = FoldOperator(
         spec,
         Add(("d",)),
-        FoldMaps(lambda ctx, inputs: StructuredValue({"value": inputs["x"]})),
+        FoldMaps(lambda inputs: inputs["x"]),
     )
     compiled = compile_cpu(
         operator,

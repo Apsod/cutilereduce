@@ -89,13 +89,14 @@ axes and loop-program counts. The tile grids form a Cartesian product, visited
 in cyclic diagonals so a budget does not exhaust backward variants of only the
 first forward shape. Equal stage tiles are visited first; subsequent diagonals
 decouple them. Ordered prefix/checkpoint schedules retain shared chunk layouts;
-independent checkpoint reconstruction is not implemented. CPU supports
-online/tree/partial/checkpoint families. cuTile supports online forward and
-prefix-free backward. Ordered backward requires compatible checkpoint forward.
-Unsupported combinations are explicit rejections. `sweep.truncated` reports a
-candidate budget cutoff; it does not mean the entire domain was explored.
-The default cap is 1,000,000 candidates in the planner and CPU search examples;
-smaller budgets can be supplied explicitly.
+independent checkpoint reconstruction is not implemented. CPU supports online/tree/partial/checkpoint families. cuTile supports
+online (including single-tile `FoldMode.FULL`), partial, and checkpoint forward
+families alongside prefix-free and prefix-dependent backward; intra-tile tree
+forward remains CPU/reference-only. Ordered backward requires compatible
+checkpoint forward. Unsupported combinations are explicit rejections.
+`sweep.truncated` reports a candidate budget cutoff; it does not mean the entire
+domain was explored. The default cap is 1,000,000 candidates in the planner and
+CPU search examples; smaller budgets can be supplied explicitly.
 
 Supply `parameter_domains` to override forward/backward tile domains, explore
 embed tiles or partition choices, or pass concrete `ScheduleCandidate` objects
@@ -112,8 +113,9 @@ sweep = problem.sweep(backward=True, max_candidates=256, parameter_domains={
 Allowed parameters are `tile.<axis>`, `backward_tile.<axis>`,
 `embed_tile.<batch-axis>`, `partition_count`, and `loop_programs`. Inner axes
 remain resident in the present backends. Floating-point contraction precision
-is declared on the operator; changing it requires lowering another program.
-The current search does not invent precision permissions or carrier layouts.
+is declared via `PrecisionPolicy` on the operator; changing it requires lowering
+another program. The current search does not invent precision permissions or
+carrier layouts.
 
 ## Empirical tuning and reuse
 
@@ -156,10 +158,11 @@ f_again = compile_cpu_candidate(op, result.problem, candidate)
 
 For cuTile, use `tune_cutile(..., analytical_target=target)` and
 `compile_cutile_candidate` on a CUDA-capable host. The runtime emits saved
-execution-carrier stores, separate embed/finalize launches, and an autograd
-binding. Ordered cuTile backward and partial/tree cuTile forward still require
-new backend implementations and are rejected. GPU compilation is lazy at first
-launch, before steady-state timing.
+execution-carrier or checkpoint stores, separate forward/embed/finalize launches
+across online, partial, and checkpoint schedules, and an autograd binding for
+both prefix-free and prefix-dependent backward. Intra-tile tree cuTile forward
+remains rejected. GPU compilation is lazy at first launch, before steady-state
+timing.
 
 `tune_report` orchestrates staged tuning for a `StagedBackend` and a timing adapter
 with `measure_stage`. `tune_report(..., stagewise=False)` explicitly requests
@@ -238,8 +241,8 @@ CPU cache assumptions and GPU occupancy/communication implementations.
 `make bench_cpu` tunes forward and finalize independently at each thread count,
 validates/times the single CPU embed implementation, and benchmarks the compatible
 composition against eager PyTorch and SDPA. The per-stage shortlist is controlled
-by `BENCH_CPU_SHORTLIST` (default 3); tuning repetitions use
-`BENCH_CPU_TUNE_ITERATIONS` (default 10). The report's `tuning_searches` contains
+by `BENCH_CPU_SHORTLIST` (default 10); tuning repetitions use
+`BENCH_CPU_TUNE_ITERATIONS` (default 100). The report's `tuning_searches` contains
 analytical search metadata, stage measurements/failures and the selected stages.
 The direct CLI equivalent is:
 
@@ -288,25 +291,30 @@ Backends implement `specialize`, `realize`, `compile` and `execution_adapter`:
 - The space supplies templates; the model supplies domains and legality flags.
   Backend-specific integer domains use `extra_parameter_domains`. Shared search
   contains no CPU/cuTile-name dispatch.
-- Realization fixes a candidate into an `Implementation` with `BoundExecution`
-  (recursive bound loops) or `TiledExecution` (tiled SSA). More execution IR kinds
-  require shared visitors; missing rules are explicit errors.
-- Shared analysis derives logical work, padded repetition, traffic, storage and
-  commit costs from that IR, applying specialized physical region/stage rules.
+- Realization fixes a candidate into an `Implementation` carrying the shared
+  5-primitive `PrimitivePlan` (`MapStage`, `FoldStage`, `MapFoldStage`,
+  `ScanStage`, `MapScanStage`, parameterized by `FoldMode`) plus optional
+  backend-private payload. Missing stage/cost rules raise explicit errors.
+- Shared `analyze_primitive_plan` derives logical work, padded repetition,
+  traffic, storage and commit costs from `PrimitivePlan`, applying specialized
+  physical region/stage rules.
 - Compilation consumes the retained realization. The execution adapter owns
   synchronization and timing, not scheduling or winner selection.
 
-CPU emission and costing consume the same bound forward/backward choices and
-region fusion/reuse registry. cuTile costs its fused online stage, saved execution
-buffers, embed stage and finalize SSA without requiring a GPU. Both concrete
-sweeps use this path, including `PlanningProblem.sweep` when supplied a model from
-`cpu_analytical_target` or `cutile_analytical_target`.
+CPU emission and costing consume the same lowered `PrimitivePlan` choices, CPU
+loop nests (`backends/cpu/_loops.py`), and region fusion/reuse registry. cuTile
+costs its online/partial/checkpoint forward stages, saved execution/checkpoint
+buffers, embed stage, and prefix-free or prefix-dependent finalize stages
+without requiring a GPU. Both concrete sweeps use this path, including
+`PlanningProblem.sweep` when supplied a model from `cpu_analytical_target` or
+`cutile_analytical_target`.
 
-`PlanningProblem.estimate` also supports partially bound, template-level symbolic
-estimates. Fully bound backend estimates and sweeps realize concrete IR. Generic
-models without a realizer provide coarse template estimates; they do not claim
-physical implementation fidelity. Frozen fixtures verify numerical parity for
-ragged Add, partial folds, asymmetric attention and ordered checkpoints.
+`PlanningProblem.estimate` constructs a symbolic `PrimitivePlan` directly from
+partially bound schedule parameters and passes it through the same
+`analyze_primitive_plan` cost visitor used for concrete backend realizations.
+Generic models without a realizer provide coarse template estimates; they do not
+claim physical implementation fidelity. Frozen fixtures verify numerical parity
+for ragged Add, partial folds, asymmetric attention and ordered checkpoints.
 
 Hardware, binding and modeling have distinct roles: CPU/GPU target records
 provide resources; low-level `ExecutionTarget` binds legal tiles; `BackendModel`

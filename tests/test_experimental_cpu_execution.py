@@ -1,13 +1,16 @@
 import torch
 
-from cutilereduce.experimental import Add, Affine, AffineLWS, FoldMaps, FoldOperator, FoldSpec, LogSumExp, LogWeightedSum, Product, StructuredValue, TensorSpec
+from cutilereduce.experimental import Add, Affine, AffineLWS, FoldMaps, FoldOperator, FoldSpec, LogSumExp, LogWeightedSum, Product, TensorSpec
+from cutilereduce.experimental.algebra.add import ScalarRecord
+from cutilereduce.experimental.algebra.lws import LWSFactor
+from cutilereduce.experimental.ir import contract, where
 from cutilereduce.experimental.planning.scheduled import CommitMode, schedule_backward_program
 from cutilereduce.experimental.backends.cpu.schedule import CpuScheduleConfig, CpuStageConfig
 from cutilereduce.experimental.backends.cpu.runtime import compile_cpu
 from cutilereduce.experimental.backends.cpu.benchmark import benchmark_cpu, benchmark_cpu_training, scheduled_memory_metrics
 from cutilereduce.experimental.backends.cpu.codegen import emit_cpp_source
 from cutilereduce.experimental.planning.templates import build_schedule_space
-from cutilereduce.experimental.planning.ssa import scheduled_to_ssa, liveness
+from cutilereduce.experimental.planning.ssa import lower_backward_stage, liveness
 
 
 def test_generated_cpu_add_forward_and_backward():
@@ -17,12 +20,8 @@ def test_generated_cpu_add_forward_and_backward():
         fold_axes=("f",),
     )
 
-    def to_factor(ctx, inputs):
-        del ctx
-        return StructuredValue({"value": inputs["x"]})
-
     compiled = compile_cpu(
-        FoldOperator(spec, Add(), FoldMaps(to_factor)),
+        FoldOperator(spec, Add(), FoldMaps(lambda inputs: inputs["x"])),
         {"b": 5, "f": 5},
         backward=True,
         schedule=CpuScheduleConfig(
@@ -80,21 +79,13 @@ def test_generated_cpu_lws_attention_forward_and_backward():
     )
     algebra = LogWeightedSum(("dv",))
 
-    def to_factor(ctx, inputs):
-        return StructuredValue(
-            {
-                "log_weight": ctx.contract(
-                    inputs["query"], inputs["key"], over=("dqk",)
-                ),
-                "value": inputs["value"],
-            }
+    def to_factor(inputs):
+        return LWSFactor(
+            log_weight=contract(inputs["query"], inputs["key"], over=("dqk",)),
+            value=inputs["value"],
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
-
-    operator = FoldOperator(spec, algebra, FoldMaps(to_factor, to_output))
+    operator = FoldOperator(spec, algebra, FoldMaps(to_factor, lambda s: s.value))
     source = emit_cpp_source(operator.lower(backward=False), sizes, backward=False)
     map_fold_source = source.split(
         "std::vector<torch::Tensor> project_output", maxsplit=1
@@ -156,22 +147,14 @@ def test_scheduled_cpu_attention_backward_uses_local_accumulation_and_atomics():
         fold_axes=("r",),
     )
 
-    def to_factor(ctx, inputs):
-        return StructuredValue(
-            {
-                "log_weight": ctx.contract(
-                    inputs["query"], inputs["key"], over=("dqk",)
-                ),
-                "value": inputs["value"],
-            }
+    def to_factor(inputs):
+        return LWSFactor(
+            log_weight=contract(inputs["query"], inputs["key"], over=("dqk",)),
+            value=inputs["value"],
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
-
     operator = FoldOperator(
-        spec, LogWeightedSum(("dv",)), FoldMaps(to_factor, to_output)
+        spec, LogWeightedSum(("dv",)), FoldMaps(to_factor, lambda s: s.value)
     )
     problem = operator.lower()
     backward_program = schedule_backward_program(
@@ -180,7 +163,7 @@ def test_scheduled_cpu_attention_backward_uses_local_accumulation_and_atomics():
         loop_axis="l",
         tiles={"l": 2, "r": 3},
     )
-    ssa = scheduled_to_ssa(backward_program)
+    ssa = lower_backward_stage(backward_program)
     assert {carry.result.name for carry in ssa.loop.carries} == {
         "key.final",
         "value.final",
@@ -253,25 +236,19 @@ def test_generated_cpu_lws_bfloat16_inputs_accumulate_float32():
     )
     algebra = LogWeightedSum(("v",))
 
-    def to_factor(ctx, inputs):
-        return StructuredValue(
-            {
-                "log_weight": ctx.contract(
-                    inputs["query"],
-                    inputs["key"],
-                    over=("q",),
-                    dtype="float32",
-                ),
-                "value": ctx.cast(inputs["value"], "float32"),
-            }
+    def to_factor(inputs):
+        return LWSFactor(
+            log_weight=contract(
+                inputs["query"],
+                inputs["key"],
+                over=("q",),
+                dtype="float32",
+            ),
+            value=inputs["value"].cast("float32"),
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["value"]})
-
     compiled = compile_cpu(
-        FoldOperator(spec, algebra, FoldMaps(to_factor, to_output)), sizes
+        FoldOperator(spec, algebra, FoldMaps(to_factor, lambda s: s.value)), sizes
     )
     query = torch.randn(2, 4, dtype=torch.bfloat16)
     key = torch.randn(2, 3, 4, dtype=torch.bfloat16)
@@ -291,12 +268,8 @@ def test_generated_cpu_logsumexp_forward_and_backward():
         fold_axes=("f",),
     )
 
-    def to_factor(ctx, inputs):
-        del ctx
-        return StructuredValue({"value": inputs["x"]})
-
     compiled = compile_cpu(
-        FoldOperator(spec, LogSumExp(), FoldMaps(to_factor)),
+        FoldOperator(spec, LogSumExp(), FoldMaps(lambda inputs: inputs["x"])),
         {"b": 2, "f": 5},
         backward=True,
     )
@@ -324,18 +297,15 @@ def test_generated_cpu_affine_checkpointed_backward():
         fold_axes=("f",),
     )
 
-    def to_factor(ctx, inputs):
-        del ctx
+    def to_factor(inputs):
         return algebra.value(
-            acting=StructuredValue({"value": inputs["scale"]}),
-            payload=StructuredValue({"value": inputs["payload"]}),
+            acting=ScalarRecord(value=inputs["scale"]),
+            payload=ScalarRecord(value=inputs["payload"]),
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["payload"]["value"]})
-
-    operator = FoldOperator(spec, algebra, FoldMaps(to_factor, to_output))
+    operator = FoldOperator(
+        spec, algebra, FoldMaps(to_factor, lambda s: s["payload"].value)
+    )
     compiled = compile_cpu(
         operator,
         {"b": 2, "f": 4, "d": 3},
@@ -376,26 +346,15 @@ def test_generated_cpu_product_cross_entropy_forward_and_backward():
     )
     algebra = Product(normalizer=LogSumExp(), target=Add())
 
-    def to_factor(ctx, inputs):
-        logits = ctx.contract(inputs["context"], inputs["targets"], over=("d",))
+    def to_factor(inputs):
+        logits = contract(inputs["context"], inputs["targets"], over=("d",))
         return algebra.value(
-            normalizer=StructuredValue({"value": logits}),
-            target=StructuredValue(
-                {
-                    "value": ctx.where(
-                        inputs["is_target"],
-                        logits,
-                        ctx.full(logits.axes, 0.0),
-                    )
-                }
-            ),
+            normalizer=ScalarRecord(value=logits),
+            target=ScalarRecord(value=where(inputs["is_target"], logits, 0.0)),
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue(
-            {"loss": semantic["normalizer"]["value"] - semantic["target"]["value"]}
-        )
+    def to_output(semantic):
+        return {"loss": semantic["normalizer"].value - semantic["target"].value}
 
     operator = FoldOperator(spec, algebra, FoldMaps(to_factor, to_output))
     sizes = {"b": 2, "v": 4, "d": 3}
@@ -446,23 +405,18 @@ def test_generated_cpu_affine_lws_has_finite_empty_prefix_gradient():
         fold_axes=("f",),
     )
 
-    def to_factor(ctx, inputs):
-        del ctx
+    def to_factor(inputs):
         return algebra.value(
-            acting=StructuredValue({"value": inputs["scale"]}),
-            payload=StructuredValue(
-                {
-                    "log_weight": inputs["log_weight"],
-                    "value": inputs["value"],
-                }
+            acting=ScalarRecord(value=inputs["scale"]),
+            payload=LWSFactor(
+                log_weight=inputs["log_weight"],
+                value=inputs["value"],
             ),
         )
 
-    def to_output(ctx, semantic):
-        del ctx
-        return StructuredValue({"value": semantic["payload"]["value"]})
-
-    operator = FoldOperator(spec, algebra, FoldMaps(to_factor, to_output))
+    operator = FoldOperator(
+        spec, algebra, FoldMaps(to_factor, lambda s: s["payload"].value)
+    )
     compiled = compile_cpu(
         operator,
         {"b": 2, "f": 3, "d": 2},

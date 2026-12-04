@@ -36,10 +36,11 @@ from cutilereduce.experimental.planning.ssa import SpecializedSchedule
 from cutilereduce.experimental.planning.target import ExecutionTarget
 
 
-from .codegen import emit_cpp_source
+from .codegen import CpuEmitContext, emit_cpp_source
+from .realization import CpuRegionRealizations
 
 
-def _cpu_build_flags(*, scheduled_backward: bool = False):
+def cpu_build_flags(*, scheduled_backward: bool = False):
     """Match ATen's parallel backend when compiling local generated loops."""
     import torch
 
@@ -54,7 +55,10 @@ def _cpu_build_flags(*, scheduled_backward: bool = False):
     return cflags, ldflags
 
 
-def _region_arguments(region: TensorRegion, values: dict[str, Any]) -> list[Any]:
+_cpu_build_flags = cpu_build_flags
+
+
+def region_arguments(region: TensorRegion, values: dict[str, Any]) -> list[Any]:
     arguments = []
     for name, _ in region.arguments:
         candidates = (name, name.replace("saved_execution.", "execution."))
@@ -65,12 +69,18 @@ def _region_arguments(region: TensorRegion, values: dict[str, Any]) -> list[Any]
     return arguments
 
 
-def _bind_results(region: TensorRegion, tensors: list[Any]) -> dict[str, Any]:
+_region_arguments = region_arguments
+
+
+def bind_results(region: TensorRegion, tensors: list[Any]) -> dict[str, Any]:
     if len(tensors) != len(region.results):
         raise ValueError("compiled region returned the wrong number of values")
     return {
         name: tensor for (name, _), tensor in zip(region.results, tensors, strict=True)
     }
+
+
+_bind_results = bind_results
 
 
 @dataclass
@@ -624,8 +634,9 @@ class _CompiledFoldFunction:
         return Function.apply(*inputs)
 
 
-def compile_cpu(
+def _compile_cpu_scheduled(
     operator: FoldOperator | None,
+    problem: FoldProgram,
     sizes: dict[str, int],
     *,
     plan: ForwardScheduleTemplate | None = None,
@@ -635,21 +646,13 @@ def compile_cpu(
     backward_schedule: CpuScheduleConfig | None = None,
     backward_program: ScheduledBackwardProgram | None = None,
     target: CpuTarget | None = None,
-    _region_realizations=None,
-    _program=None,
-    _forward_scheduled=None,
-    _backward_scheduled=None,
-    _emit_forward=True,
+    region_realizations: CpuRegionRealizations | None = None,
+    forward_scheduled: CpuScheduledPlan | None = None,
+    backward_scheduled: CpuScheduledPlan | None = None,
+    emit_forward: bool = True,
 ) -> CompiledCpuFold:
-    """Compile size-specialized symbolic regions into a cached C++ extension."""
     from torch.utils.cpp_extension import load_inline
 
-    if _program is None:
-        if operator is None:
-            raise ValueError("compilation requires an operator or a lowered program")
-        problem = operator.lower(backward=backward)
-    else:
-        problem = _program
     schedule_space = build_schedule_space(problem)
     if backward_program is not None:
         if not backward:
@@ -666,10 +669,13 @@ def compile_cpu(
     if plan is None and schedule is None:
         from cutilereduce.experimental.planning.analysis import PlanningProblem
         from cutilereduce.experimental.backends.cpu.tuning import (
-            compile_cpu_candidate, cpu_analytical_target, candidate_cpu_configs,
+            compile_cpu_candidate,
+            cpu_analytical_target,
+            candidate_cpu_configs,
         )
-        target = target or CpuTarget.detect()
         from cutilereduce.experimental.planning.batched import resolve_implementation
+
+        target = target or CpuTarget.detect()
         planning = PlanningProblem(problem, cpu_analytical_target(target), sizes)
         finalists = planning.sweep(backward=backward).shortlist(1, per_family=0)
         if not finalists:
@@ -677,14 +683,20 @@ def compile_cpu(
         if backward_program is not None or backward_schedule is not None:
             # An explicitly supplied backward implementation is authoritative.
             # Select forward decisions without replacing that implementation.
-            selected, schedule, _ = candidate_cpu_configs(planning, finalists[0].candidate)
+            selected, schedule, _ = candidate_cpu_configs(
+                planning, finalists[0].candidate
+            )
             if finalists[0].implementation is not None:
-                _forward_scheduled = resolve_implementation(finalists[0].implementation).execution.forward
+                resolved = resolve_implementation(finalists[0].implementation)
+                forward_scheduled = resolved.metadata.forward_scheduled
+                region_realizations = resolved.metadata.region_provider
         elif finalists[0].implementation is not None:
-            from .backend import CpuBackend
-            return CpuBackend().compile(resolve_implementation(finalists[0].implementation))
+            resolved = resolve_implementation(finalists[0].implementation)
+            return compile_cpu_implementation(resolved)
         else:
-            return compile_cpu_candidate(operator, planning, finalists[0].candidate, target=target)
+            return compile_cpu_candidate(
+                operator, planning, finalists[0].candidate, target=target
+            )
     else:
         selected = plan or schedule_space.forward[0]
     if (
@@ -697,20 +709,20 @@ def compile_cpu(
         )
     from cutilereduce.experimental.backends.cpu.schedule import schedule_cpu
 
-    forward_scheduled = _forward_scheduled or schedule_cpu(
+    resolved_forward = forward_scheduled or schedule_cpu(
         problem,
         selected,
         sizes,
         target=target,
         config=schedule,
     )
-    scheduled = forward_scheduled
+    scheduled = resolved_forward
     if backward:
         backward_plan = schedule_space.backward[0]
         training = schedule_space.compose(selected, backward_plan)
         if problem.requires_prefix:
             forward_partition_count = None
-            root = forward_scheduled.forward[0].bindings[0].expression
+            root = resolved_forward.forward[0].bindings[0].expression
             if isinstance(root, CpuLoop) and root.operation == "map":
                 forward_partition_count = root.iteration.count
             configured_chunks = (
@@ -730,19 +742,19 @@ def compile_cpu(
                 scratch_bytes_per_worker=configured_scratch,
                 stages=configured_stages,
             )
-        backward_scheduled = _backward_scheduled or schedule_cpu(
+        resolved_backward = backward_scheduled or schedule_cpu(
             problem,
             backward_plan,
             sizes,
-            target=forward_scheduled.target,
+            target=resolved_forward.target,
             config=backward_schedule,
         )
         scheduled = CpuScheduledPlan(
             training,
-            forward_scheduled.sizes,
-            forward_scheduled.target,
-            forward_scheduled.forward,
-            backward_scheduled.backward,
+            resolved_forward.sizes,
+            resolved_forward.target,
+            resolved_forward.forward,
+            resolved_backward.backward,
         )
     if backward and backward_program is None and not problem.requires_prefix:
         if len(problem.spec.fold_axes) != 1:
@@ -809,9 +821,14 @@ def compile_cpu(
         return result
 
     extents = {full_extent}
-    for stage in ((*scheduled.forward, *scheduled.backward) if _emit_forward else scheduled.backward):
+    for stage in (
+        (*scheduled.forward, *scheduled.backward)
+        if emit_forward
+        else scheduled.backward
+    ):
         for binding in stage.bindings:
             extents.update(required_extents(binding.expression, full_extent))
+    emit_context = CpuEmitContext(region_realizations or CpuRegionRealizations())
     modules = {}
     compile_start = time.perf_counter()
     for extent in sorted(extents):
@@ -820,13 +837,17 @@ def compile_cpu(
         source = emit_cpp_source(
             problem,
             local_sizes,
-            region_realizations=_region_realizations,
+            emit_context=emit_context,
             backward=backward,
             scheduled_backward=(backward_program if extent == full_extent else None),
-            scheduled_forward=(scheduled if extent == full_extent and _emit_forward else None),
+            scheduled_forward=(
+                scheduled if extent == full_extent and emit_forward else None
+            ),
             forward_extents=(tuple(sorted(extents)) if extent == full_extent else ()),
         )
-        extra_cflags, extra_ldflags = _cpu_build_flags(scheduled_backward=backward_program is not None)
+        extra_cflags, extra_ldflags = cpu_build_flags(
+            scheduled_backward=backward_program is not None
+        )
         key = json.dumps(
             {
                 "source": source,
@@ -872,4 +893,64 @@ def compile_cpu(
     )
 
 
-__all__ = ["CompiledCpuFold", "compile_cpu"]
+def compile_cpu_implementation(
+    implementation: Any,
+    *,
+    emit_forward: bool = True,
+) -> CompiledCpuFold:
+    """Compile an already-realized CPU Implementation without private kwargs."""
+    program = implementation.backend_program
+    config = implementation.metadata
+    return _compile_cpu_scheduled(
+        None,
+        program.program,
+        dict(program.sizes),
+        plan=implementation.forward.template,
+        backward=implementation.candidate.backward if emit_forward else True,
+        schedule=config.forward,
+        backward_schedule=config.backward,
+        backward_program=config.scheduled_backward if not emit_forward or implementation.candidate.backward else None,
+        target=program.hardware,
+        region_realizations=config.region_provider,
+        forward_scheduled=config.forward_scheduled,
+        backward_scheduled=config.backward_scheduled,
+        emit_forward=emit_forward,
+    )
+
+
+def compile_cpu(
+    operator: FoldOperator,
+    sizes: dict[str, int],
+    *,
+    plan: ForwardScheduleTemplate | None = None,
+    backward: bool = False,
+    verbose: bool = False,
+    schedule: CpuScheduleConfig | None = None,
+    backward_schedule: CpuScheduleConfig | None = None,
+    backward_program: ScheduledBackwardProgram | None = None,
+    target: CpuTarget | None = None,
+) -> CompiledCpuFold:
+    """Compile size-specialized symbolic regions into a cached C++ extension."""
+    problem = operator.lower(backward=backward)
+    return _compile_cpu_scheduled(
+        operator,
+        problem,
+        sizes,
+        plan=plan,
+        backward=backward,
+        verbose=verbose,
+        schedule=schedule,
+        backward_schedule=backward_schedule,
+        backward_program=backward_program,
+        target=target,
+    )
+
+
+__all__ = [
+    "CompiledCpuFold",
+    "bind_results",
+    "compile_cpu",
+    "compile_cpu_implementation",
+    "cpu_build_flags",
+    "region_arguments",
+]
