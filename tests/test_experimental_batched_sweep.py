@@ -12,7 +12,7 @@ from cutilereduce.experimental.backends.cutile.analysis import cutile_analytical
 from cutilereduce.experimental.backends.cutile.target import CuTileTarget
 from cutilereduce.experimental.planning.analysis import PlanningProblem
 from cutilereduce.experimental.planning.batched import DeferredImplementation, resolve_implementation
-from test_experimental_cost_parity import cases
+from test_experimental_execution_cost import cases
 
 
 @pytest.mark.parametrize("case", list(cases()), ids=lambda c: c[0])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from cutilereduce.experimental.ir.core import (
@@ -70,6 +71,138 @@ def discover_tile_mask(region: TensorRegion) -> TileMaskComparison | None:
     if left is None or right is None:
         return None
     return TileMaskComparison(condition.op.removeprefix("compare_"), left, right)
+
+
+@dataclass(frozen=True)
+class IndexedGather:
+    """A reduction over one axis that selects at most one coordinate."""
+
+    axis: str
+    index_id: int
+    value_id: int
+    identity: float
+
+
+@dataclass(frozen=True)
+class IndexedUpdate:
+    """A pointwise op that modifies at most one coordinate along one axis."""
+
+    axis: str
+    index_id: int
+    base_id: int
+    delta_id: int
+    op: str  # "add" or "replace"
+
+
+def _is_constant_equal(node: TensorNode, expected: float) -> bool:
+    if node.op == "zero":
+        return expected == 0.0
+    if node.op not in {"constant", "full"}:
+        return False
+    value = _attribute(node, "value")
+    return isinstance(value, int | float) and not isinstance(value, bool) and float(value) == expected
+
+
+def _match_axis_equality(
+    region: TensorRegion,
+    cond_id: int,
+    required_axis: str | None = None,
+) -> tuple[str, int] | None:
+    """Match ``axis_index(a) == idx`` where ``idx`` does not depend on ``a``."""
+    cond = region.nodes[cond_id]
+    if cond.op not in {"compare_equal", "compare_eq"} or len(cond.inputs) != 2:
+        return None
+    left_id, right_id = cond.inputs
+    left, right = region.nodes[left_id], region.nodes[right_id]
+    for candidate, other_id, other in ((left, right_id, right), (right, left_id, left)):
+        if candidate.op != "axis_index":
+            continue
+        axis = str(_attribute(candidate, "axis"))
+        if required_axis is not None and axis != required_axis:
+            continue
+        if axis not in other.axes and other.dtype in {"int32", "int64"}:
+            return axis, other_id
+    return None
+
+
+def discover_indexed_gather(
+    region: TensorRegion,
+    node_id: int,
+) -> IndexedGather | None:
+    """Recognize ``reduce_<op>(where(axis_index(a) == idx, expr, id), over=(a,))``."""
+    node = region.nodes[node_id]
+    identities = {"reduce_sum": 0.0, "reduce_max": float("-inf"), "reduce_min": float("inf")}
+    if node.op not in identities:
+        return None
+    over = tuple(_attribute(node, "over", ()))
+    if len(over) != 1:
+        return None
+    axis = over[0]
+    identity = identities[node.op]
+    src = region.nodes[node.inputs[0]]
+    # Unwrap bounded domain mask_identity if present.
+    if (
+        src.op == "mask_identity"
+        and len(src.inputs) == 3
+        and region.nodes[src.inputs[0]].op == "domain_valid"
+        and _is_constant_equal(region.nodes[src.inputs[2]], identity)
+    ):
+        src = region.nodes[src.inputs[1]]
+    if src.op != "where" or len(src.inputs) != 3:
+        return None
+    cond_id, when_true, when_false = src.inputs
+    if not _is_constant_equal(region.nodes[when_false], identity):
+        return None
+    matched = _match_axis_equality(region, cond_id, required_axis=axis)
+    if matched is None:
+        return None
+    _, index_id = matched
+    return IndexedGather(axis=axis, index_id=index_id, value_id=when_true, identity=identity)
+
+
+def discover_indexed_update(
+    region: TensorRegion,
+    node_id: int,
+) -> IndexedUpdate | None:
+    """Recognize ``base + where(axis_index(a) == idx, delta, 0)`` or ``where(axis_index(a) == idx, new, base)``."""
+    node = region.nodes[node_id]
+    if node.op == "add" and len(node.inputs) == 2:
+        for maybe_where, base_id in (
+            (node.inputs[0], node.inputs[1]),
+            (node.inputs[1], node.inputs[0]),
+        ):
+            w = region.nodes[maybe_where]
+            if w.op != "where" or len(w.inputs) != 3:
+                continue
+            cond_id, when_true, when_false = w.inputs
+            if not _is_constant_equal(region.nodes[when_false], 0.0):
+                continue
+            matched = _match_axis_equality(region, cond_id)
+            if matched is None:
+                continue
+            axis, index_id = matched
+            if axis in node.axes:
+                return IndexedUpdate(
+                    axis=axis,
+                    index_id=index_id,
+                    base_id=base_id,
+                    delta_id=when_true,
+                    op="add",
+                )
+    elif node.op == "where" and len(node.inputs) == 3:
+        cond_id, when_true, when_false = node.inputs
+        matched = _match_axis_equality(region, cond_id)
+        if matched is not None:
+            axis, index_id = matched
+            if axis in node.axes:
+                return IndexedUpdate(
+                    axis=axis,
+                    index_id=index_id,
+                    base_id=when_false,
+                    delta_id=when_true,
+                    op="replace",
+                )
+    return None
 
 
 def _attribute(node: TensorNode, name: str, default: Any = None) -> Any:
@@ -189,9 +322,152 @@ def simplify_constants(program: TensorProgram) -> TensorProgram:
                         TensorNode(new_id, "neg", (right,), old.axes, old.dtype)
                     )
                     continue
+                else:
+                    # Fold multiply(where(cond, a * c1, -inf), c2) -> where(cond, a * (c1 * c2), -inf)
+                    # for finite positive c2 (e.g. causal attention scale * log2(e)).
+                    folded = False
+                    for scale_val, where_id in ((right_value, left), (left_value, right)):
+                        if (
+                            isinstance(scale_val, int | float)
+                            and not isinstance(scale_val, bool)
+                            and math.isfinite(scale_val)
+                            and scale_val > 0
+                            and nodes[where_id].op == "where"
+                            and len(nodes[where_id].inputs) == 3
+                        ):
+                            w_cond, w_true, w_false = nodes[where_id].inputs
+                            if (
+                                constant_value(w_false) == float("-inf")
+                                and nodes[w_true].op == "multiply"
+                                and len(nodes[w_true].inputs) == 2
+                            ):
+                                ml, mr = nodes[w_true].inputs
+                                ml_val, mr_val = constant_value(ml), constant_value(mr)
+                                inner_x = None
+                                inner_c = None
+                                if (
+                                    isinstance(mr_val, int | float)
+                                    and not isinstance(mr_val, bool)
+                                    and math.isfinite(mr_val)
+                                    and nodes[ml].axes == old.axes
+                                ):
+                                    inner_x, inner_c = ml, float(mr_val)
+                                elif (
+                                    isinstance(ml_val, int | float)
+                                    and not isinstance(ml_val, bool)
+                                    and math.isfinite(ml_val)
+                                    and nodes[mr].axes == old.axes
+                                ):
+                                    inner_x, inner_c = mr, float(ml_val)
+                                if inner_x is not None and inner_c is not None:
+                                    c_id = len(nodes)
+                                    nodes.append(
+                                        TensorNode(
+                                            c_id,
+                                            "constant",
+                                            (),
+                                            (),
+                                            old.dtype,
+                                            (("value", inner_c * float(scale_val)),),
+                                        )
+                                    )
+                                    m_id = len(nodes)
+                                    nodes.append(
+                                        TensorNode(
+                                            m_id,
+                                            "multiply",
+                                            (inner_x, c_id),
+                                            old.axes,
+                                            old.dtype,
+                                        )
+                                    )
+                                    w_id = len(nodes)
+                                    remap[old.id] = w_id
+                                    nodes.append(
+                                        TensorNode(
+                                            w_id,
+                                            "where",
+                                            (w_cond, m_id, w_false),
+                                            old.axes,
+                                            old.dtype,
+                                        )
+                                    )
+                                    folded = True
+                                    break
+                    if folded:
+                        continue
             elif old.op == "divide":
                 if right_value == 1 and nodes[left].axes == old.axes:
                     alias = left
+        elif old.op == "contract" and len(inputs) == 2 and _attribute(old, "precision") is None:
+            part = _attribute(old, "contraction_axes")
+            if (
+                isinstance(part, ContractionAxes)
+                and not part.lhs_free
+                and not part.rhs_free
+                and part.reduce
+            ):
+                c_left, c_right = inputs
+                unit_src: int | None = None
+                if constant_value(c_right) == 1 and set(part.reduce) <= set(nodes[c_left].axes):
+                    unit_src = c_left
+                elif constant_value(c_left) == 1 and set(part.reduce) <= set(nodes[c_right].axes):
+                    unit_src = c_right
+                if unit_src is not None and (
+                    tuple(a for a in nodes[unit_src].axes if a not in part.reduce) == old.axes
+                ):
+                    new_id = len(nodes)
+                    remap[old.id] = new_id
+                    nodes.append(
+                        TensorNode(
+                            new_id,
+                            "reduce_sum",
+                            (unit_src,),
+                            old.axes,
+                            old.dtype,
+                            (("over", part.reduce),),
+                        )
+                    )
+                    continue
+        elif old.op in {"where", "mask_identity"} and len(inputs) == 3:
+            cond, when_true, when_false = inputs
+            if when_true == when_false and nodes[when_true].axes == old.axes:
+                alias = when_true
+            else:
+                cond_node = nodes[cond]
+                if cond_node.op in {"constant", "full"} and isinstance(
+                    _attribute(cond_node, "value"), bool
+                ):
+                    branch = when_true if _attribute(cond_node, "value") else when_false
+                    if nodes[branch].axes == old.axes:
+                        alias = branch
+                elif old.op == "where" and old.dtype == "bool" and nodes[cond].axes == old.axes:
+                    t_node, f_node = nodes[when_true], nodes[when_false]
+                    t_val = (
+                        _attribute(t_node, "value")
+                        if t_node.op in {"constant", "full"}
+                        else None
+                    )
+                    f_val = (
+                        _attribute(f_node, "value")
+                        if f_node.op in {"constant", "full"}
+                        else None
+                    )
+                    if t_val is True and f_val is False:
+                        alias = cond
+                    elif t_val is False and f_val is True:
+                        new_id = len(nodes)
+                        remap[old.id] = new_id
+                        nodes.append(
+                            TensorNode(
+                                new_id,
+                                "logical_not",
+                                (cond,),
+                                old.axes,
+                                old.dtype,
+                            )
+                        )
+                        continue
 
         if alias is not None:
             remap[old.id] = alias
@@ -234,6 +510,80 @@ def eliminate_dead_code(program: TensorProgram) -> TensorProgram:
         live.add(node_id)
         pending.extend(program.node(node_id).inputs)
     return _renumber(program, live)
+
+
+_COMMUTATIVE_OPS = frozenset(
+    {
+        "add",
+        "multiply",
+        "minimum",
+        "maximum",
+        "compare_eq",
+        "compare_equal",
+        "compare_ne",
+        "compare_not_equal",
+        "logical_and",
+        "logical_or",
+    }
+)
+
+
+def _attr_key(attributes: tuple[tuple[str, object], ...]) -> tuple[tuple[str, object], ...]:
+    import math
+
+    normalized: list[tuple[str, object]] = []
+    for name, value in attributes:
+        if isinstance(value, bool):
+            normalized.append((name, ("bool", value)))
+        elif isinstance(value, float):
+            normalized.append(
+                (name, ("float", value, math.copysign(1.0, value)) if not math.isnan(value) else ("nan",))
+            )
+        else:
+            normalized.append((name, value))
+    return tuple(normalized)
+
+
+def eliminate_common_subexpressions(program: TensorProgram) -> TensorProgram:
+    """Deduplicate identical pure nodes while preserving structural boundaries."""
+    nodes: list[TensorNode] = []
+    remap: dict[int, int] = {}
+    seen: dict[object, int] = {}
+    for old in program.nodes:
+        inputs = tuple(remap[value] for value in old.inputs)
+        if old.op not in {"input", "argument", "materialize"}:
+            norm_inputs = (
+                tuple(sorted(inputs))
+                if old.op in _COMMUTATIVE_OPS and len(inputs) == 2
+                else inputs
+            )
+            key = (old.op, norm_inputs, old.axes, old.dtype, _attr_key(old.attributes))
+            try:
+                existing = seen.get(key)
+            except TypeError:
+                existing = None
+            else:
+                if existing is not None:
+                    remap[old.id] = existing
+                    continue
+                seen[key] = len(nodes)
+        new_id = len(nodes)
+        remap[old.id] = new_id
+        nodes.append(
+            TensorNode(
+                id=new_id,
+                op=old.op,
+                inputs=inputs,
+                axes=old.axes,
+                dtype=old.dtype,
+                attributes=old.attributes,
+            )
+        )
+    return TensorProgram(
+        program.axes,
+        tuple(nodes),
+        tuple((name, remap[node_id]) for name, node_id in program.outputs),
+    )
 
 
 def _contraction_axes(
@@ -485,6 +835,7 @@ def plan_materializations(program: TensorProgram) -> TensorProgram:
 def optimize_program(program: TensorProgram) -> TensorProgram:
     """Run the canonical tensor-IR passes in their required order."""
     program = simplify_constants(program)
+    program = eliminate_common_subexpressions(program)
     program = eliminate_dead_code(program)
     program = discover_contractions(program)
     program = canonicalize_contractions(program)
@@ -507,6 +858,7 @@ def program_to_region(program: TensorProgram) -> TensorRegion:
         TensorProgram(program.axes, program.nodes, tuple(result_ids)), kept
     )
     symbolic = simplify_constants(symbolic)
+    symbolic = eliminate_common_subexpressions(symbolic)
     symbolic = eliminate_dead_code(symbolic)
     symbolic = discover_contractions(symbolic)
     symbolic = canonicalize_contractions(symbolic)
@@ -530,16 +882,66 @@ def program_to_region(program: TensorProgram) -> TensorRegion:
     return TensorRegion(symbolic.axes, symbolic.nodes, arguments, symbolic.outputs)
 
 
+def specialize_full_domain(region: TensorRegion) -> TensorRegion:
+    """Specialize a region for unpadded backends where ``domain_valid`` is always true.
+
+    Replaces ``domain_valid`` with constant ``True``, simplifies constants/identities,
+    deduplicates common subexpressions, and prunes dead nodes while preserving all
+    declared formal arguments in their original order.
+    """
+    if not any(node.op == "domain_valid" for node in region.nodes):
+        return region
+    replaced = tuple(
+        TensorNode(
+            id=node.id,
+            op="constant",
+            inputs=(),
+            axes=(),
+            dtype="bool",
+            attributes=(("value", True),),
+        )
+        if node.op == "domain_valid"
+        else node
+        for node in region.nodes
+    )
+    symbolic = TensorProgram(region.axes, replaced, region.results)
+    symbolic = simplify_constants(symbolic)
+    symbolic = eliminate_common_subexpressions(symbolic)
+    live: set[int] = set()
+    pending = [node_id for _, node_id in symbolic.outputs]
+    pending.extend(node.id for node in symbolic.nodes if node.op == "argument")
+    while pending:
+        node_id = pending.pop()
+        if node_id in live:
+            continue
+        live.add(node_id)
+        pending.extend(symbolic.node(node_id).inputs)
+    symbolic = _renumber(symbolic, live)
+    arg_by_name = {
+        str(_attribute(node, "name")): node.id
+        for node in symbolic.nodes
+        if node.op == "argument"
+    }
+    arguments = tuple((name, arg_by_name[name]) for name, _ in region.arguments)
+    return TensorRegion(symbolic.axes, symbolic.nodes, arguments, symbolic.outputs)
+
+
 __all__ = [
     "AxisAffineIndex",
+    "IndexedGather",
+    "IndexedUpdate",
     "TileMaskComparison",
     "canonicalize_contractions",
     "discover_contractions",
+    "discover_indexed_gather",
+    "discover_indexed_update",
     "discover_tile_mask",
+    "eliminate_common_subexpressions",
     "eliminate_dead_code",
     "optimize_program",
     "plan_materializations",
     "program_to_region",
     "realize_contraction_precision",
     "simplify_constants",
+    "specialize_full_domain",
 ]

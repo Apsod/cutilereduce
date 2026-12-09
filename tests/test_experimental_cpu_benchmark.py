@@ -78,3 +78,23 @@ def test_benchmark_tunes_each_thread_count_and_compares_only_its_winner(monkeypa
         assert len(tuning['stage_measurements']) == 3
         for timings in report['results'][thread].values():
             assert set(timings) == {'full', 'torch_eager', 'torch_sdpa', f'tuned_t{thread}'}
+
+
+@pytest.mark.parametrize("workload", ["attention", "causal_attention", "xentropy", "attention_matmul"])
+def test_benchmark_workloads_build_and_lower(workload):
+    from examples.experimental_cpu_tiles import build_workload
+
+    torch.manual_seed(0)
+    spec = build_workload(workload, length=8, dimension=4, vocab=16, fold_length=8)
+    program = spec.op.lower(backward=True)
+    assert program.map_fold is not None
+    assert program.map_finalize_map_vjp is not None
+    grad_inputs = tuple(t for t in spec.inputs if t.requires_grad)
+    eager = spec.references["torch_eager"](*spec.inputs)
+    eager_grads = torch.autograd.grad(eager, grad_inputs, spec.cotangent)
+    if "torch_sdpa" in spec.references:
+        sdpa = spec.references["torch_sdpa"](*spec.inputs)
+        torch.testing.assert_close(sdpa, eager, rtol=1e-4, atol=1e-5)
+        sdpa_grads = torch.autograd.grad(sdpa, grad_inputs, spec.cotangent)
+        for a, e in zip(sdpa_grads, eager_grads, strict=True):
+            torch.testing.assert_close(a, e, rtol=1e-4, atol=1e-5)

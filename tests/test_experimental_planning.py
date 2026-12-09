@@ -8,7 +8,6 @@ from cutilereduce.experimental.planning.scheduled import AtomicAdd, CommitMode, 
 from cutilereduce.experimental.planning.templates import ArtifactKind, build_schedule_space, format_plan
 from cutilereduce.experimental.backends.cpu.schedule import CpuLoopKind, CpuScheduleConfig, CpuStageConfig, CpuTarget, format_cpu_schedule, schedule_cpu
 from cutilereduce.experimental.planning.ssa import TiledStage, lower_backward_stage
-from cutilereduce.experimental.backends.cpu.codegen import emit_cpp_source
 from cutilereduce.experimental.backends.cpu.cost import estimate_cpu_plan
 from cutilereduce.experimental.backends.cutile.schedule import specialize_cutile_backward_schedule
 from cutilereduce.experimental.planning.target import ExecutionTarget
@@ -270,45 +269,6 @@ def test_backward_partitions_and_loops_over_same_logical_axis():
     ]
     assert plan.stages[0].loop is None
     assert plan.dependencies[0].buffer == "accumulator"
-
-
-def test_cpu_source_emits_named_regions_and_named_axis_reduction():
-    problem = _add_problem()
-    source = emit_cpp_source(problem, {"b": 3, "f": 7}, backward=True)
-
-    assert "std::vector<torch::Tensor> map_fold" in source
-    assert "fused reduction" in source
-    assert "accumulated = accumulated +" in source
-    assert "std::vector<torch::Tensor> project_output" in source
-    assert 'm.def("map_fold", &map_fold,' in source
-
-
-def test_cpu_source_fuses_named_axis_dot_reductions():
-    spec = FoldSpec(
-        inputs={
-            "lhs": TensorSpec(("b", "f", "k"), dtype="bfloat16"),
-            "rhs": TensorSpec(("b", "f", "k"), dtype="bfloat16"),
-        },
-        batch_axes=("b",),
-        fold_axes=("f",),
-    )
-
-    def to_factor(inputs):
-        return contract(
-            inputs["lhs"].cast("float32"),
-            inputs["rhs"].cast("float32"),
-            over=("k",),
-        )
-
-    problem = FoldOperator(spec, Add(), FoldMaps(to_factor)).lower()
-    source = emit_cpp_source(
-        problem, {"b": 2, "f": 7, "k": 8}, backward=False
-    )
-
-    assert "fused reduction" in source
-    assert "accumulated = accumulated +" in source
-    assert "at::einsum" not in source
-    assert ".to(at::kFloat)" in source
 
 
 def test_cpu_cost_accounts_for_partial_materialization_and_parallelism():

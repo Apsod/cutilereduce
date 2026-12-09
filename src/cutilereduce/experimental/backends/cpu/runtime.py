@@ -650,6 +650,7 @@ def _compile_cpu_scheduled(
     forward_scheduled: CpuScheduledPlan | None = None,
     backward_scheduled: CpuScheduledPlan | None = None,
     emit_forward: bool = True,
+    emit_embed: bool = True,
 ) -> CompiledCpuFold:
     from torch.utils.cpp_extension import load_inline
 
@@ -820,14 +821,19 @@ def _compile_cpu_scheduled(
             offset += local
         return result
 
-    extents = {full_extent}
-    for stage in (
-        (*scheduled.forward, *scheduled.backward)
-        if emit_forward
-        else scheduled.backward
-    ):
-        for binding in stage.bindings:
-            extents.update(required_extents(binding.expression, full_extent))
+    forward_tile_extents: set[int] = set()
+    if emit_forward:
+        for stage in scheduled.forward:
+            for binding in stage.bindings:
+                forward_tile_extents.update(required_extents(binding.expression, full_extent))
+    backward_tile_extents: set[int] = set()
+    if backward:
+        for stage in scheduled.backward:
+            for binding in stage.bindings:
+                backward_tile_extents.update(required_extents(binding.expression, full_extent))
+    extents = {full_extent} | backward_tile_extents
+    if emit_forward and problem.requires_prefix:
+        extents.update(forward_tile_extents)
     emit_context = CpuEmitContext(region_realizations or CpuRegionRealizations())
     modules = {}
     compile_start = time.perf_counter()
@@ -839,11 +845,17 @@ def _compile_cpu_scheduled(
             local_sizes,
             emit_context=emit_context,
             backward=backward,
+            emit_forward=emit_forward,
+            emit_embed=emit_embed if extent == full_extent else False,
             scheduled_backward=(backward_program if extent == full_extent else None),
             scheduled_forward=(
                 scheduled if extent == full_extent and emit_forward else None
             ),
-            forward_extents=(tuple(sorted(extents)) if extent == full_extent else ()),
+            forward_extents=(
+                tuple(sorted(forward_tile_extents))
+                if extent == full_extent and emit_forward
+                else ()
+            ),
         )
         extra_cflags, extra_ldflags = cpu_build_flags(
             scheduled_backward=backward_program is not None
@@ -897,24 +909,32 @@ def compile_cpu_implementation(
     implementation: Any,
     *,
     emit_forward: bool = True,
+    emit_backward: bool | None = None,
+    emit_embed: bool = True,
 ) -> CompiledCpuFold:
     """Compile an already-realized CPU Implementation without private kwargs."""
     program = implementation.backend_program
     config = implementation.metadata
+    want_backward = (
+        (implementation.candidate.backward if emit_forward else True)
+        if emit_backward is None
+        else emit_backward
+    )
     return _compile_cpu_scheduled(
         None,
         program.program,
         dict(program.sizes),
         plan=implementation.forward.template,
-        backward=implementation.candidate.backward if emit_forward else True,
+        backward=want_backward,
         schedule=config.forward,
         backward_schedule=config.backward,
-        backward_program=config.scheduled_backward if not emit_forward or implementation.candidate.backward else None,
+        backward_program=config.scheduled_backward if want_backward else None,
         target=program.hardware,
         region_realizations=config.region_provider,
         forward_scheduled=config.forward_scheduled,
         backward_scheduled=config.backward_scheduled,
         emit_forward=emit_forward,
+        emit_embed=emit_embed,
     )
 
 

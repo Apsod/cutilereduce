@@ -215,13 +215,14 @@ class KernelCost:
     gemm_shape: tuple[Any, ...] = ()
     reused_from: int | None = None
     outputs: tuple[int, ...] = ()
+    reused_outputs: tuple[int, ...] = ()
 
     def subs(self, values):
         return KernelCost(self.kind, self.work.subs(values),
                           bind(self.read_bytes, values), bind(self.write_bytes, values),
                           bind(self.allocated_bytes, values), bind(self.working_set_bytes, values),
                           bind(self.elements, values), tuple(bind(x, values) for x in self.gemm_shape),
-                          self.reused_from, self.outputs)
+                          self.reused_from, self.outputs, self.reused_outputs)
 
 
 @dataclass(frozen=True)

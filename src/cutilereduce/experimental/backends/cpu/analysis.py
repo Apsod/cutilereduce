@@ -24,15 +24,16 @@ def analyze_cpu_region(region: TensorRegion, extents=None, *, implementation=Non
     """
     sizes = {a: sym.Symbol(a) for a in region.axes}
     sizes.update(extents or {})
-    facts = analyze_region_facts(region)
-    logical = facts.cost.subs(sizes)
-    contraction_facts = {c.node_id: c for c in facts.contractions}
     implementation = implementation or realize_cpu_region(region)
     if implementation.region is not region:
         raise ValueError("CPU realization belongs to another region")
     fusion = implementation.fusion
-    nodes = region.nodes
-    storage = {i: i for _, i in region.arguments}
+    active_region = fusion.region
+    facts = analyze_region_facts(active_region)
+    logical = facts.cost.subs(sizes)
+    contraction_facts = {c.node_id: c for c in facts.contractions}
+    nodes = active_region.nodes
+    storage = {i: i for _, i in active_region.arguments}
     retained = {}
     kernels = []
     peaks = [0]
@@ -40,48 +41,75 @@ def analyze_cpu_region(region: TensorRegion, extents=None, *, implementation=Non
     def size(i):
         return facts.values[i].nbytes(sizes)
 
+    def _group_work(group, step_root, inside_ids):
+        w = OperationCost()
+        g_node = nodes[step_root]
+        g_count = elements(group.axes, sizes)
+        for i in inside_ids:
+            inline = nodes[i]
+            if inline.op in {"constant", "full", "zero", "domain_valid", "stop_gradient"}:
+                continue
+            w += analyze_operation(replace(inline, axes=group.axes), nodes, sizes)
+        if group.dot:
+            w += OperationCost(arithmetic=g_count)
+        if group.reduction:
+            w += OperationCost(reduction_ops=elements(g_node.axes, sizes) *
+                               sym.SaturateSub(elements(group.reduce_axes, sizes), 1))
+        if step_root in fusion.combined_reductions:
+            reduction = nodes[fusion.combined_reductions[step_root]]
+            w += OperationCost(reduction_ops=elements(reduction.axes, sizes) *
+                               sym.SaturateSub(elements(reduction.attribute("over"), sizes), 1))
+        return w, g_count
+
     for step in fusion.steps:
         node = nodes[step.root]
         group = fusion.groups.get(step.root)
+        pipeline = fusion.pipelines.get(step.root)
         work = OperationCost()
-        count = elements(group.axes if group else node.axes, sizes)
-        if group:
-            for i in step.inside:
-                inline = nodes[i]
-                if inline.op in {"constant", "full", "zero", "domain_valid", "stop_gradient"}:
-                    continue
-                work += analyze_operation(replace(inline, axes=group.axes), nodes, sizes)
-            if group.dot:
-                work += OperationCost(arithmetic=count)
-            if group.reduction:
-                work += OperationCost(reduction_ops=elements(node.axes, sizes) *
-                                      sym.SaturateSub(elements(group.reduce_axes, sizes), 1))
-            if len(step.outputs) > 1:
-                reduction = nodes[step.outputs[1]]
-                work += OperationCost(reduction_ops=elements(reduction.axes, sizes) *
-                                      sym.SaturateSub(elements(reduction.attribute("over"), sizes), 1))
+        if pipeline is not None:
+            count = 0
+            for sub in pipeline.substeps:
+                sub_w, sub_c = _group_work(fusion.groups[sub.root], sub.root, sub.inside)
+                work += sub_w
+                count += sub_c
+        elif group is not None:
+            work, count = _group_work(group, step.root, step.inside)
         else:
+            count = elements(node.axes, sizes)
             work = analyze_operation(node, nodes, sizes)
         reads = sum(size(i) for i in dict.fromkeys(step.inputs))
         writes = sum(size(i) for i in step.outputs) if step.kind != "alias" else 0
         allocated = 0
-        touched = {storage.get(i, i): size(i) for i in step.inputs}
+        reuse_dict = dict(step.reused_map)
+        if step.reused_from is not None and not reuse_dict:
+            reuse_dict[step.root] = step.reused_from
+
+        def working_footprint(tid):
+            full_bytes = size(tid)
+            if pipeline is not None and nodes[tid].axes[:len(pipeline.outer_axes)] == pipeline.outer_axes:
+                outer_elems = sym.Max(1, elements(pipeline.outer_axes, sizes))
+                strip_elems = sym.Min(outer_elems, 16)
+                return full_bytes * strip_elems / outer_elems
+            return full_bytes
+
+        touched = {storage.get(i, i): working_footprint(i) for i in step.inputs}
         for i in step.outputs:
             if step.kind == "alias":
                 storage[i] = storage.get(step.inputs[0], step.inputs[0])
-            elif i == step.root and step.reused_from is not None:
-                storage[i] = storage[step.reused_from]
+            elif i in reuse_dict:
+                storage[i] = storage[reuse_dict[i]]
             else:
                 storage[i] = i
                 allocated += size(i)
                 retained[i] = size(i)
-            touched[storage[i]] = size(i)
+            touched[storage[i]] = sym.Max(touched.get(storage[i], 0), working_footprint(i))
         shape = ()
         if step.kind == "gemm":
             dimensions = contraction_facts[node.id].dimensions(sizes)
             shape = tuple(dimensions[role] for role in ("B", "M", "N", "K"))
         kernels.append(KernelCost(step.kind, work, reads, writes, allocated,
-                                  sum(touched.values()), count, shape, step.reused_from, step.outputs))
+                                  sum(touched.values()), count, shape, step.reused_from,
+                                  step.outputs, tuple(reuse_dict)))
         peaks.append(sum(retained.values()))
     realization = RegionRealizationCost(tuple(kernels), sym.Max(*peaks))
     return RegionCost(sum((k.work for k in kernels), OperationCost()),
@@ -182,10 +210,12 @@ class CpuCostModel:
                 memory += transfer
                 penalty += stalls
                 execution += sym.Max(base + stalls, transfer)
-                allocation_count = (len(kernel.outputs) - int(kernel.reused_from is not None)
+                reused_count = (len(kernel.reused_outputs) if kernel.reused_outputs
+                                else int(kernel.reused_from is not None))
+                allocation_count = (len(kernel.outputs) - reused_count
                                     if kernel.kind != "alias" else 0)
                 latency = (self.gemm_call_seconds if kernel.kind == "gemm" else
-                           self.native_call_seconds if kernel.kind in {"pointwise", "reduction"} else self.aten_call_seconds)
+                           self.native_call_seconds if kernel.kind in {"pointwise", "reduction", "pipeline"} else self.aten_call_seconds)
                 dispatch += count * (latency + allocation_count * self.allocation_seconds) / external
         # Region arguments/commits outside the kernels and local accumulation
         # are conservatively charged as cache traffic; atomics have a distinct

@@ -72,13 +72,18 @@ def _product(axes: tuple[str, ...], sizes: dict[str, int]) -> int:
 def _canonical_matrix_operand(
     expression: str,
     source_axes: tuple[str, ...],
-    target_axes: tuple[str, ...],
+    batch_axes: tuple[str, ...],
+    row_axes: tuple[str, ...],
+    col_axes: tuple[str, ...],
     shape: tuple[int, ...],
+    sizes: dict[str, int],
     *,
+    use_batched: bool,
     source_dtype: str,
     target_dtype: str,
 ) -> str:
     """Permute and flatten a bounded region value for an ATen GEMM call."""
+    target_axes = (*batch_axes, *row_axes, *col_axes)
     if set(source_axes) != set(target_axes) or len(source_axes) != len(target_axes):
         raise ValueError(
             "contraction operand axes do not match the contraction partition"
@@ -86,10 +91,24 @@ def _canonical_matrix_operand(
     result = expression
     if source_dtype != target_dtype:
         result = f"({result}).to({_CPP_DTYPE[target_dtype]})"
-    if source_axes != target_axes:
-        permutation = tuple(source_axes.index(axis) for axis in target_axes)
-        result = f"({result}).permute({_dims_literal(permutation)})"
-    return f"({result}).reshape({_dims_literal(shape)})"
+    active_source = tuple(a for a in source_axes if sizes[a] > 1)
+    active_batch = tuple(a for a in batch_axes if sizes[a] > 1)
+    active_rows = tuple(a for a in row_axes if sizes[a] > 1)
+    active_cols = tuple(a for a in col_axes if sizes[a] > 1)
+    if active_source == (*active_batch, *active_rows, *active_cols):
+        return f"({result}).reshape({_dims_literal(shape)})"
+    if (
+        active_rows
+        and active_cols
+        and active_source == (*active_batch, *active_cols, *active_rows)
+    ):
+        if use_batched:
+            transposed_shape = (shape[0], shape[2], shape[1])
+            return f"({result}).reshape({_dims_literal(transposed_shape)}).transpose(1, 2)"
+        transposed_shape = (shape[1], shape[0])
+        return f"({result}).reshape({_dims_literal(transposed_shape)}).t()"
+    permutation = tuple(source_axes.index(axis) for axis in target_axes)
+    return f"({result}).permute({_dims_literal(permutation)}).reshape({_dims_literal(shape)})"
 
 
 def _emit_contraction(
@@ -98,6 +117,8 @@ def _emit_contraction(
     inputs: list[str],
     partition: ContractionAxes,
     sizes: dict[str, int],
+    *,
+    reused_accumulator: bool = False,
 ) -> str:
     """Lower a named-axis contraction to mm/bmm through canonical B/M/N/K."""
     precision = _attr(node, "precision")
@@ -118,10 +139,9 @@ def _emit_contraction(
     lhs_size = _product(lhs_free, sizes)
     rhs_size = _product(rhs_free, sizes)
     reduce_size = _product(reduce, sizes)
+    use_batched = batch_size > 1
 
-    lhs_axes = (*batch, *lhs_free, *reduce)
-    rhs_axes = (*batch, *reduce, *rhs_free)
-    if batch:
+    if use_batched:
         lhs_shape = (batch_size, lhs_size, reduce_size)
         rhs_shape = (batch_size, reduce_size, rhs_size)
     else:
@@ -130,36 +150,54 @@ def _emit_contraction(
     lhs = _canonical_matrix_operand(
         inputs[0],
         input_nodes[0].axes,
-        lhs_axes,
+        batch,
+        lhs_free,
+        reduce,
         lhs_shape,
+        sizes,
+        use_batched=use_batched,
         source_dtype=input_nodes[0].dtype,
         target_dtype=node.dtype,
     )
     rhs = _canonical_matrix_operand(
         inputs[1],
         input_nodes[1].axes,
-        rhs_axes,
+        batch,
+        reduce,
+        rhs_free,
         rhs_shape,
+        sizes,
+        use_batched=use_batched,
         source_dtype=input_nodes[1].dtype,
         target_dtype=node.dtype,
     )
-    product = f"at::bmm({lhs}, {rhs})" if batch else f"at::mm({lhs}, {rhs})"
+    product = f"at::bmm({lhs}, {rhs})" if use_batched else f"at::mm({lhs}, {rhs})"
 
     canonical_axes = (*batch, *lhs_free, *rhs_free)
     canonical_shape = tuple(sizes[axis] for axis in canonical_axes)
     if node.op == "contract_accumulate":
-        accumulator = _align(inputs[2], input_nodes[2].axes, canonical_axes)
-        if input_nodes[2].dtype != node.dtype:
-            accumulator = f"({accumulator}).to({_CPP_DTYPE[node.dtype]})"
         matrix_shape = (
-            (batch_size, lhs_size, rhs_size) if batch else (lhs_size, rhs_size)
+            (batch_size, lhs_size, rhs_size) if use_batched else (lhs_size, rhs_size)
         )
-        accumulator = (
-            f"({accumulator}).expand({_dims_literal(canonical_shape)})"
-            f".reshape({_dims_literal(matrix_shape)})"
-        )
-        operation = "baddbmm" if batch else "addmm"
-        product = f"at::{operation}({accumulator}, {lhs}, {rhs})"
+        operation = "baddbmm" if use_batched else "addmm"
+        if reused_accumulator:
+            acc_expr = inputs[2]
+            inplace_op = "baddbmm_" if use_batched else "addmm_"
+            viewed = f"({acc_expr}).reshape({_dims_literal(matrix_shape)})"
+            product = (
+                f"(({acc_expr}).is_contiguous() "
+                f"? ({viewed}.{inplace_op}({lhs}, {rhs})) "
+                f": at::{operation}({viewed}, {lhs}, {rhs}))"
+            )
+        else:
+            accumulator = _align(inputs[2], input_nodes[2].axes, canonical_axes)
+            if input_nodes[2].dtype != node.dtype:
+                accumulator = f"({accumulator}).to({_CPP_DTYPE[node.dtype]})"
+            accumulator = (
+                f"({accumulator}).expand({_dims_literal(canonical_shape)})"
+                f".reshape({_dims_literal(matrix_shape)})"
+            )
+            product = f"at::{operation}({accumulator}, {lhs}, {rhs})"
     result = f"({product}).reshape({_dims_literal(canonical_shape)})"
     if canonical_axes != node.axes:
         if set(canonical_axes) != set(node.axes):
@@ -167,6 +205,14 @@ def _emit_contraction(
         permutation = tuple(canonical_axes.index(axis) for axis in node.axes)
         result = f"({result}).permute({_dims_literal(permutation)})"
     return result
+
+
+def _region_index_axes(region: TensorRegion) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            str(_attr(node, "axis")) for node in region.nodes if node.op == "axis_index"
+        )
+    )
 
 
 def _emit_region(
@@ -177,6 +223,9 @@ def _emit_region(
     nested_names: dict[int, str] | None = None,
     fuse: bool = True,
     implementation=None,
+    offset_axes: tuple[str, ...] = (),
+    serial: bool = False,
+    include_headers: bool = True,
 ) -> str:
     from .fusion import HEADERS
     from .realization import realize_cpu_region
@@ -185,30 +234,46 @@ def _emit_region(
         raise ValueError("CPU realization does not match region or fusion mode")
     implementation = implementation or (realize_cpu_region(region) if fuse else None)
     fusion = implementation.fusion if implementation is not None else None
+    active_region = fusion.region if fusion is not None else region
     owned: set[int] = set()
     function = _cpp_name(name)
-    argument_names = {node_id: _cpp_name(arg) for arg, node_id in region.arguments}
-    parameters = ", ".join(
+    argument_names = {node_id: _cpp_name(arg) for arg, node_id in active_region.arguments}
+    index_axes = _region_index_axes(active_region)
+    param_list = [
         f"const torch::Tensor& {argument_names[node_id]}"
-        for _, node_id in region.arguments
-    )
+        for _, node_id in active_region.arguments
+    ]
+    param_list.extend(f"int64_t offset_{_cpp_name(axis)} = 0" for axis in offset_axes)
+    parameters = ", ".join(param_list)
     lines = [f"std::vector<torch::Tensor> {function}({parameters}) {{",
              "  at::NoGradGuard no_grad;"]
+    for axis in index_axes:
+        if axis not in offset_axes:
+            lines.append(f"  constexpr int64_t offset_{_cpp_name(axis)} = 0;")
     values: dict[int, str] = dict(argument_names)
-    for node in region.nodes:
+    ordered_nodes = (
+        [active_region.nodes[step.root] for step in fusion.steps]
+        if fusion is not None
+        else list(active_region.nodes)
+    )
+    for node in ordered_nodes:
         if fusion is not None and node.id not in fusion.required:
             continue
         if node.id in argument_names:
             continue
         if node.id in values:
             continue
+        if fusion is not None and node.id in fusion.pipelines:
+            lines.extend(fusion.emit_pipeline(node.id, values, sizes, owned, serial=serial))
+            for out_id in fusion.step_outputs[node.id]:
+                values[out_id] = f"v{out_id}"
+                owned.add(out_id)
+            continue
         if fusion is not None and node.id in fusion.groups:
-            lines.extend(fusion.emit(node.id, values, sizes, owned))
-            values[node.id] = f"v{node.id}"
-            if node.id in fusion.combined_reductions:
-                combined = fusion.combined_reductions[node.id]
-                values[combined] = f"v{combined}"
-                owned.add(combined)
+            lines.extend(fusion.emit(node.id, values, sizes, owned, serial=serial))
+            for out_id in fusion.step_outputs[node.id]:
+                values[out_id] = f"v{out_id}"
+                owned.add(out_id)
             continue
         if node.op.startswith("associative_scan_"):
             combine = _attr(node, "combine_region")
@@ -216,7 +281,7 @@ def _emit_region(
                 raise TypeError("associative scan is missing its combine region")
             group = tuple(
                 candidate
-                for candidate in region.nodes
+                for candidate in active_region.nodes
                 if candidate.op.startswith("associative_scan_")
                 and candidate.inputs == node.inputs
                 and _attr(candidate, "combine_region") == combine
@@ -256,7 +321,7 @@ def _emit_region(
             )
             factor_names = {}
             for path, factor_id in zip(paths, factor_ids, strict=True):
-                factor_node = region.nodes[factor_id]
+                factor_node = active_region.nodes[factor_id]
                 dimension = factor_node.axes.index(scan_axis)
                 factor_name = f"factor_{node.id}_{len(factor_names)}"
                 lines.append(
@@ -288,7 +353,7 @@ def _emit_region(
             continue
         variable = f"v{node.id}"
         inputs = [values[node_id] for node_id in node.inputs]
-        input_nodes = [region.nodes[node_id] for node_id in node.inputs]
+        input_nodes = [active_region.nodes[node_id] for node_id in node.inputs]
         match node.op:
             case "domain_valid":
                 expression = (
@@ -297,8 +362,9 @@ def _emit_region(
                 )
             case "axis_index":
                 axis = _attr(node, "axis")
+                off = f"offset_{_cpp_name(axis)}"
                 expression = (
-                    f"at::arange({sizes[axis]}, "
+                    f"at::arange({off}, {off} + {sizes[axis]}, "
                     f"at::TensorOptions().dtype({_CPP_DTYPE[node.dtype]}))"
                 )
             case "constant":
@@ -433,8 +499,20 @@ def _emit_region(
                 partition = _attr(node, "contraction_axes")
                 if not isinstance(partition, ContractionAxes):
                     raise TypeError("contract node has invalid axis metadata")
+                reused_acc = (
+                    node.op == "contract_accumulate"
+                    and fusion is not None
+                    and fusion.reused_buffers.get(node.id) == node.inputs[2]
+                )
+                if reused_acc:
+                    owned.discard(node.inputs[2])
                 expression = _emit_contraction(
-                    node, input_nodes, inputs, partition, sizes
+                    node,
+                    input_nodes,
+                    inputs,
+                    partition,
+                    sizes,
+                    reused_accumulator=reused_acc,
                 )
             case _:
                 raise NotImplementedError(
@@ -444,8 +522,8 @@ def _emit_region(
         values[node.id] = variable
         if node.op not in {"stop_gradient", "cast"}:
             owned.add(node.id)
-    results = ", ".join(values[node_id] for _, node_id in region.results)
+    results = ", ".join(values[node_id] for _, node_id in active_region.results)
     lines.append(f"  return {{{results}}};")
     lines.append("}")
     body = "\n".join(lines)
-    return HEADERS + "\n" + body if fusion is not None and fusion.groups else body
+    return HEADERS + "\n" + body if include_headers and fusion is not None and fusion.groups else body

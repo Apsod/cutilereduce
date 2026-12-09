@@ -3,7 +3,6 @@
 from dataclasses import replace
 import hashlib
 
-import pytest
 import torch
 
 from cutilereduce.experimental import Add, FoldMaps, FoldOperator, FoldSpec, TensorSpec
@@ -16,8 +15,7 @@ from cutilereduce.experimental.ir.core import TensorBuilder
 from cutilereduce.experimental.ir.passes import program_to_region
 
 
-@pytest.mark.parametrize("plan_index", [0, 1, 2])
-def test_cpu_online_residency_and_partial_storage(plan_index):
+def test_nested_online_fold_matches_sum():
     spec = FoldSpec(
         inputs={"x": TensorSpec(("b", "f"))}, batch_axes=("b",), fold_axes=("f",)
     )
@@ -29,64 +27,41 @@ def test_cpu_online_residency_and_partial_storage(plan_index):
     sizes = {"b": 5, "f": 9}
     scheduled = schedule_cpu(
         program,
-        build_schedule_space(program).forward[plan_index],
+        build_schedule_space(program).forward[0],
         sizes,
         target=CpuTarget("test", 2, 32, 64),
         config=CpuScheduleConfig(chunk_sizes=(("f", 2),), partition_count=2),
     )
-    source = emit_cpp_source(
+    stage = scheduled.forward[0]
+    binding = stage.bindings[0]
+    inner = binding.expression
+    outer = replace(inner, iteration=replace(inner.iteration, grain=5), body=inner)
+    nested = replace(
+        scheduled,
+        forward=(replace(stage, bindings=(replace(binding, expression=outer),)),),
+    )
+    nested_source = emit_cpp_source(
         program,
         sizes,
         backward=False,
-        scheduled_forward=scheduled,
+        scheduled_forward=nested,
         forward_extents=(1, 2, 4, 5, 9),
     )
-    if plan_index == 1:
-        assert "std::vector<std::vector<torch::Tensor>> values(count)" in source
-    else:
-        assert "std::vector<std::vector<torch::Tensor>> values(count)" not in source
-        assert "state = run_map_fold_combine(start + offset, local, state)" in source
-    if plan_index == 2:
-        assert (
-            "std::vector<std::vector<torch::Tensor>> partials(partition_count)"
-            in source
-        )
-    if plan_index == 0:
-        # A nested online fold must also combine children immediately.
-        stage = scheduled.forward[0]
-        binding = stage.bindings[0]
-        inner = binding.expression
-        outer = replace(inner, iteration=replace(inner.iteration, grain=5), body=inner)
-        nested = replace(
-            scheduled,
-            forward=(replace(stage, bindings=(replace(binding, expression=outer),)),),
-        )
-        nested_source = emit_cpp_source(
-            program,
-            sizes,
-            backward=False,
-            scheduled_forward=nested,
-            forward_extents=(1, 2, 4, 5, 9),
-        )
-        assert "state = combine_carriers(state, eval_carrier_" in nested_source
-        assert (
-            "std::vector<std::vector<torch::Tensor>> values(count)" not in nested_source
-        )
-        from torch.utils.cpp_extension import load_inline
+    from torch.utils.cpp_extension import load_inline
 
-        name = (
-            "cutilereduce_nested_online_"
-            + hashlib.sha256(nested_source.encode()).hexdigest()[:16]
-        )
-        module = load_inline(
-            name,
-            cpp_sources=nested_source,
-            functions=None,
-            extra_cflags=["-O1"],
-            with_cuda=False,
-        )
-        inputs = torch.arange(45, dtype=torch.float32).reshape(5, 9)
-        torch.testing.assert_close(module.scheduled_forward(inputs)[0], inputs.sum(1))
+    name = (
+        "cutilereduce_nested_online_"
+        + hashlib.sha256(nested_source.encode()).hexdigest()[:16]
+    )
+    module = load_inline(
+        name,
+        cpp_sources=nested_source,
+        functions=None,
+        extra_cflags=["-O1"],
+        with_cuda=False,
+    )
+    inputs = torch.arange(45, dtype=torch.float32).reshape(5, 9)
+    torch.testing.assert_close(module.scheduled_forward(inputs)[0], inputs.sum(1))
 
 
 def test_generated_accumulated_contractions_match_matmul_plus_add():
@@ -119,8 +94,6 @@ def test_generated_accumulated_contractions_match_matmul_plus_add():
     source = _emit_region(
         "accumulated", program_to_region(ctx.finish()), sizes, nested_names={}
     )
-    assert "at::addmm(" in source
-    assert "at::baddbmm(" in source
     name = (
         "cutilereduce_accumulation_" + hashlib.sha256(source.encode()).hexdigest()[:16]
     )

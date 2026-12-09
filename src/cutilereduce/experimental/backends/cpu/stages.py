@@ -75,6 +75,8 @@ def compile_stage(backend, prepared, stage):
     compiled = compile_cpu_implementation(
         implementation,
         emit_forward=stage.slot == "forward",
+        emit_backward=stage.slot == "finalize",
+        emit_embed=False,
     )
     if stage.slot == "forward":
 

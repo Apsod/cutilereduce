@@ -807,3 +807,35 @@ def test_affine_lws_projected_backward_uses_lws_accumulator():
         "updated_prefix.payload.normalizer",
         "updated_prefix.payload.numerator",
     }
+
+
+def test_cse_deduplicates_comparisons_and_preserves_tile_mask():
+    from cutilereduce.experimental.ir.passes import (
+        discover_tile_mask,
+        optimize_program,
+        program_to_region,
+    )
+
+    ctx = TensorBuilder({"l": 16, "r": 16, "d": 8})
+    norm = ctx.input("norm", ("l",), "float32")
+    num = ctx.input("num", ("l", "d"), "float32")
+    gt1 = norm > 0.0
+    gt2 = norm > 0.0
+    safe_denom = where(gt2, norm, 1.0)
+    quot = num / safe_denom
+    out = where(gt1, quot, 0.0)
+    ctx.materialize("out", out)
+    prog = optimize_program(ctx.finish())
+    gt_nodes = [n for n in prog.nodes if n.op in {"compare_gt", "compare_greater"}]
+    assert len(gt_nodes) == 1
+
+    # Ensure mask_identity is preserved for tile-mask discovery.
+    ctx2 = TensorBuilder({"l": 16, "r": 16})
+    x = ctx2.input("x", ("l", "r"), "float32")
+    cond = ctx2.compare("le", ctx2.axis_index("r"), ctx2.axis_index("l"))
+    masked = ctx2.mask_identity(
+        cond, x, ctx2.constant(float("-inf"), "float32"), mask_group=0
+    )
+    ctx2.materialize("masked", masked)
+    region = program_to_region(ctx2.finish())
+    assert discover_tile_mask(region) is not None

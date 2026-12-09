@@ -4,12 +4,75 @@ from dataclasses import replace
 
 import pytest
 
+from cutilereduce.experimental import Add, Affine, FoldMaps, FoldOperator, FoldSpec, TensorSpec
+from cutilereduce.experimental.algebra.add import ScalarRecord
 from cutilereduce.experimental.backends.cpu.schedule import CpuTarget
 from cutilereduce.experimental.planning.analysis import PlanningProblem, ScheduleCandidate
 from cutilereduce.experimental.backends.cpu.backend import CpuBackend
 from cutilereduce.experimental.planning.execution_cost import analyze_tiled_stage
 from cutilereduce.experimental.planning.ssa import lower_backward_stage
-from test_experimental_cost_parity import cases
+from examples.experimental_cpu_single_tile import attention_operator
+
+
+def cases():
+    add = FoldOperator(
+        FoldSpec({"x": TensorSpec(("b", "r"))}, ("b",), ("r",)),
+        Add(),
+        FoldMaps(lambda x: x["x"]),
+    )
+    algebra = Affine(("d",))
+    affine = FoldOperator(
+        FoldSpec(
+            {"scale": TensorSpec(("b", "r")), "value": TensorSpec(("b", "r", "d"))},
+            ("b",),
+            ("r",),
+        ),
+        algebra,
+        FoldMaps(
+            lambda x: algebra.value(
+                acting=ScalarRecord(value=x["scale"]),
+                payload=ScalarRecord(value=x["value"]),
+            )
+        ),
+    )
+    for family in ("online", "fused_tree", "partial_fold"):
+        yield (
+            family,
+            add,
+            {"b": 5, "r": 9},
+            family,
+            {
+                "tile.b": 2,
+                "tile.r": 4,
+                "backward_tile.b": 3,
+                "backward_tile.r": 2,
+                "partition_count": 2 if family == "partial_fold" else 1,
+            },
+            "b",
+        )
+    yield (
+        "attention",
+        attention_operator(),
+        {"h": 2, "l": 12, "g": 3, "r": 10, "dqk": 8, "dv": 6},
+        "fused_tree",
+        {
+            "tile.h": 1,
+            "tile.l": 4,
+            "tile.g": 3,
+            "tile.r": 10,
+            "backward_tile.l": 12,
+            "backward_tile.r": 2,
+        },
+        "r",
+    )
+    yield (
+        "affine",
+        affine,
+        {"b": 3, "r": 9, "d": 4},
+        "partial_scan_checkpoints",
+        {"tile.b": 2, "tile.r": 3, "partition_count": 2},
+        "r",
+    )
 
 
 @pytest.mark.parametrize("case", list(cases())[:4], ids=lambda c: c[0])

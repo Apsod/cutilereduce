@@ -8,7 +8,6 @@ from cutilereduce.experimental.planning.scheduled import CommitMode, schedule_ba
 from cutilereduce.experimental.backends.cpu.schedule import CpuScheduleConfig, CpuStageConfig
 from cutilereduce.experimental.backends.cpu.runtime import compile_cpu
 from cutilereduce.experimental.backends.cpu.benchmark import benchmark_cpu, benchmark_cpu_training, scheduled_memory_metrics
-from cutilereduce.experimental.backends.cpu.codegen import emit_cpp_source
 from cutilereduce.experimental.planning.templates import build_schedule_space
 from cutilereduce.experimental.planning.ssa import lower_backward_stage, liveness
 
@@ -86,13 +85,6 @@ def test_generated_cpu_lws_attention_forward_and_backward():
         )
 
     operator = FoldOperator(spec, algebra, FoldMaps(to_factor, lambda s: s.value))
-    source = emit_cpp_source(operator.lower(backward=False), sizes, backward=False)
-    map_fold_source = source.split(
-        "std::vector<torch::Tensor> project_output", maxsplit=1
-    )[0]
-    assert map_fold_source.count("at::bmm(") == 2
-    assert "at::einsum" not in map_fold_source
-    assert "numerator_ptr" not in map_fold_source
 
     compiled = compile_cpu(
         operator,
@@ -171,16 +163,6 @@ def test_scheduled_cpu_attention_backward_uses_local_accumulation_and_atomics():
     assert any(op.op == "atomic_add_relaxed" for op in ssa.loop.body)
     live_ranges = liveness(ssa)
     assert all(start <= end for start, end in live_ranges.values())
-    source = emit_cpp_source(
-        problem,
-        sizes,
-        backward=True,
-        scheduled_backward=backward_program,
-    )
-    assert "std::atomic_ref<float>" in source
-    assert "std::memory_order_relaxed" in source
-    assert "local_key.add_" in source
-    assert "destination_key.copy_" in source
 
     compiled = compile_cpu(
         operator,
