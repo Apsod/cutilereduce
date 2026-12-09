@@ -119,6 +119,7 @@ def _emit_contraction(
     sizes: dict[str, int],
     *,
     reused_accumulator: bool = False,
+    destination: tuple[str, str] | None = None,
 ) -> str:
     """Lower a named-axis contraction to mm/bmm through canonical B/M/N/K."""
     precision = _attr(node, "precision")
@@ -175,6 +176,34 @@ def _emit_contraction(
 
     canonical_axes = (*batch, *lhs_free, *rhs_free)
     canonical_shape = tuple(sizes[axis] for axis in canonical_axes)
+    if (
+        destination is not None
+        and node.op == "contract"
+        and canonical_axes == node.axes
+    ):
+        dest_var, dest_mode = destination
+        matrix_shape = (
+            (batch_size, lhs_size, rhs_size) if use_batched else (lhs_size, rhs_size)
+        )
+        m_dims = _dims_literal(matrix_shape)
+        c_dims = _dims_literal(canonical_shape)
+        if dest_mode == "accumulate":
+            inplace_op = "baddbmm_" if use_batched else "addmm_"
+            return (
+                f"([&]() -> torch::Tensor {{ "
+                f"if (({dest_var}).is_contiguous()) {{ ({dest_var}).reshape({m_dims}).{inplace_op}({lhs}, {rhs}); }} "
+                f"else {{ ({dest_var}).add_(({product}).reshape({c_dims})); }} "
+                f"return {dest_var}; }}())"
+            )
+        if dest_mode == "store":
+            out_op = "bmm_out" if use_batched else "mm_out"
+            return (
+                f"([&]() -> torch::Tensor {{ "
+                f"if (({dest_var}).is_contiguous()) {{ auto out_view = ({dest_var}).reshape({m_dims}); at::{out_op}(out_view, {lhs}, {rhs}); }} "
+                f"else {{ ({dest_var}).copy_(({product}).reshape({c_dims})); }} "
+                f"return {dest_var}; }}())"
+            )
+        raise ValueError(f"unknown contraction destination mode {dest_mode!r}")
     if node.op == "contract_accumulate":
         matrix_shape = (
             (batch_size, lhs_size, rhs_size) if use_batched else (lhs_size, rhs_size)
@@ -215,6 +244,37 @@ def _region_index_axes(region: TensorRegion) -> tuple[str, ...]:
     )
 
 
+def _eligible_gemm_destination_results(
+    region: TensorRegion,
+    implementation=None,
+) -> set[str]:
+    """Result names whose root is a single-use, canonical-axes GEMM ``contract``."""
+    from .realization import realize_cpu_region
+
+    impl = implementation or realize_cpu_region(region)
+    fusion = impl.fusion
+    active = fusion.region
+    used_internally = {inp for n in active.nodes for inp in n.inputs}
+    result_counts: dict[int, int] = {}
+    for _, rid in active.results:
+        result_counts[rid] = result_counts.get(rid, 0) + 1
+    eligible: set[str] = set()
+    for res_name, rid in active.results:
+        if rid in used_internally or result_counts.get(rid, 0) != 1:
+            continue
+        if rid in fusion.groups or rid in fusion.pipelines:
+            continue
+        node = active.nodes[rid]
+        if node.op != "contract":
+            continue
+        partition = _attr(node, "contraction_axes")
+        if not isinstance(partition, ContractionAxes):
+            continue
+        if (*partition.batch, *partition.lhs_free, *partition.rhs_free) == node.axes:
+            eligible.add(res_name)
+    return eligible
+
+
 def _emit_region(
     name: str,
     region: TensorRegion,
@@ -226,6 +286,7 @@ def _emit_region(
     offset_axes: tuple[str, ...] = (),
     serial: bool = False,
     include_headers: bool = True,
+    result_destinations: dict[str, tuple[str, str]] | None = None,
 ) -> str:
     from .fusion import HEADERS
     from .realization import realize_cpu_region
@@ -239,11 +300,23 @@ def _emit_region(
     function = _cpp_name(name)
     argument_names = {node_id: _cpp_name(arg) for arg, node_id in active_region.arguments}
     index_axes = _region_index_axes(active_region)
+    dest_by_node: dict[int, tuple[str, str]] = {}
+    dest_params: list[str] = []
+    if result_destinations:
+        res_map = dict(active_region.results)
+        for res_name, (param_name, dest_mode) in result_destinations.items():
+            if res_name in res_map:
+                dest_by_node[res_map[res_name]] = (param_name, dest_mode)
+                dest_params.append(param_name)
     param_list = [
         f"const torch::Tensor& {argument_names[node_id]}"
         for _, node_id in active_region.arguments
     ]
-    param_list.extend(f"int64_t offset_{_cpp_name(axis)} = 0" for axis in offset_axes)
+    offset_default = "" if dest_params else " = 0"
+    param_list.extend(
+        f"int64_t offset_{_cpp_name(axis)}{offset_default}" for axis in offset_axes
+    )
+    param_list.extend(f"torch::Tensor& {p}" for p in dest_params)
     parameters = ", ".join(param_list)
     lines = [f"std::vector<torch::Tensor> {function}({parameters}) {{",
              "  at::NoGradGuard no_grad;"]
@@ -513,6 +586,7 @@ def _emit_region(
                     partition,
                     sizes,
                     reused_accumulator=reused_acc,
+                    destination=dest_by_node.get(node.id),
                 )
             case _:
                 raise NotImplementedError(

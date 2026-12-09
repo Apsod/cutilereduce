@@ -37,6 +37,7 @@ from .regions import (
     _attr,
     _axes_literal,
     _cpp_name,
+    _eligible_gemm_destination_results,
     _emit_region as _emit_region_raw,
     _region_index_axes,
 )
@@ -165,6 +166,43 @@ def _emit_scheduled_backward(
 
     program_count = math.prod(axis.count for axis in program.program_axes)
     local_sizes = _scheduled_local_sizes(program, sizes)
+    single_full_tile = (
+        program.loop_programs == 1
+        and program.loop_axis.count == 1
+        and all(axis.count == 1 for axis in program.program_axes)
+        and len(local_sizes) == 1
+    )
+    loop = program.loop_axis
+    loop_name = _cpp_name(loop.axis)
+    scheduled_axes = {axis.axis: axis for axis in (*program.program_axes, loop)}
+    bwd_axis_bounds = {
+        axis: (f"start_{_cpp_name(axis)}", f"(start_{_cpp_name(axis)} + size_{_cpp_name(axis)} - 1)")
+        for axis in scheduled_axes
+    }
+    bwd_mask_guard = (
+        None if single_full_tile else _cpu_tile_mask_guard(region, bwd_axis_bounds, sizes)
+    )
+
+    direct_dests: dict[str, tuple[str, str]] = {}
+    direct_by_input: dict[str, str] = {}
+    if not single_full_tile:
+        eligible = _eligible_gemm_destination_results(
+            region, emit_context.realizations.realize(region)
+        )
+        for gradient in program.gradients:
+            if gradient.result_name not in eligible:
+                continue
+            g_cpp = _cpp_name(gradient.input_name)
+            if gradient.lifetime is LocalLifetime.PERSISTENT and loop.count > 1:
+                direct_dests[gradient.result_name] = (f"dest_{g_cpp}", "accumulate")
+                direct_by_input[gradient.input_name] = "accumulate"
+            elif (
+                gradient.lifetime is not LocalLifetime.PERSISTENT
+                and gradient.commit_mode is CommitMode.STORE
+            ):
+                direct_dests[gradient.result_name] = (f"dest_{g_cpp}", "store")
+                direct_by_input[gradient.input_name] = "store"
+
     variant_names = [
         f"scheduled_backward_region_{index}" for index in range(len(local_sizes))
     ]
@@ -177,6 +215,7 @@ def _emit_scheduled_backward(
             nested_names=nested_names,
             offset_axes=_region_index_axes(region),
             serial=(program_count > 1),
+            result_destinations=direct_dests or None,
         )
         for name, shape in zip(variant_names, local_sizes, strict=True)
     ]
@@ -185,9 +224,7 @@ def _emit_scheduled_backward(
         f"const torch::Tensor& {_cpp_name(name)}" for name, _ in region.arguments
     )
     lines = [f"std::vector<torch::Tensor> scheduled_backward({parameters}) {{"]
-    if (program.loop_programs == 1 and program.loop_axis.count == 1
-            and all(axis.count == 1 for axis in program.program_axes)
-            and len(local_sizes) == 1):
+    if single_full_tile:
         # One complete region already owns every returned gradient. Forward its
         # results directly instead of allocating/copying destination buffers.
         arguments = ", ".join(_cpp_name(name) for name, _ in region.arguments)
@@ -197,142 +234,236 @@ def _emit_scheduled_backward(
         return variants, "\n".join(lines)
     for gradient in program.gradients:
         node = region.nodes[dict(region.results)[gradient.result_name]]
-        factory = "empty" if gradient.commit_mode is CommitMode.STORE else "zeros"
+        direct_mode = direct_by_input.get(gradient.input_name)
+        needs_zero = (
+            gradient.commit_mode is not CommitMode.STORE
+            or bwd_mask_guard is not None
+            or direct_mode == "accumulate"
+        )
+        factory = "zeros" if needs_zero else "empty"
         lines.append(
             f"  auto grad_{_cpp_name(gradient.input_name)} = at::{factory}("
             f"{_axes_literal(gradient.axes, sizes)}, "
             f"at::TensorOptions().dtype({_CPP_DTYPE[node.dtype]}));"
         )
-    program_count = math.prod(axis.count for axis in program.program_axes)
     lines.append("  auto run_programs = [&](int64_t begin, int64_t end) {")
     lines.append("    at::NoGradGuard no_grad;")
     lines.append(
         "    for (int64_t program_id = begin; program_id < end; ++program_id) {"
     )
-    lines.append("      int64_t program_remainder = program_id;")
+    active_prog_axes = [ax for ax in program.program_axes if ax.count > 1]
+    if active_prog_axes:
+        lines.append("      int64_t program_remainder = program_id;")
     for axis in reversed(program.program_axes):
         name = _cpp_name(axis.axis)
-        lines.extend(
-            (
-                f"      const int64_t index_{name} = program_remainder % {axis.count};",
-                f"      program_remainder /= {axis.count};",
-                f"      const int64_t start_{name} = index_{name} * {axis.tile};",
-                f"      const int64_t size_{name} = std::min<int64_t>({axis.tile}, {axis.extent} - start_{name});",
+        if axis.count == 1:
+            lines.extend(
+                (
+                    f"      constexpr int64_t start_{name} = 0;",
+                    f"      constexpr int64_t size_{name} = {axis.extent};",
+                )
             )
-        )
+        else:
+            lines.extend(
+                (
+                    f"      const int64_t index_{name} = program_remainder % {axis.count};",
+                    f"      program_remainder /= {axis.count};",
+                    f"      const int64_t start_{name} = index_{name} * {axis.tile};",
+                    f"      const int64_t size_{name} = std::min<int64_t>({axis.tile}, {axis.extent} - start_{name});",
+                )
+            )
+    prog_axes_map = {ax.axis: ax for ax in program.program_axes}
+    for binding in program.arguments:
+        variable = _cpp_name(binding.name)
+        prog_slices = [
+            ax for ax in binding.sliced_axes
+            if ax != loop.axis and prog_axes_map[ax].count > 1
+        ]
+        if prog_slices:
+            lines.append(f"      auto base_{variable} = {variable};")
+            for axis in prog_slices:
+                dimension = binding.axes.index(axis)
+                axis_name = _cpp_name(axis)
+                lines.append(
+                    f"      base_{variable} = base_{variable}.narrow({dimension}, "
+                    f"start_{axis_name}, size_{axis_name});"
+                )
+
     for gradient in program.gradients:
-        if gradient.lifetime is LocalLifetime.PERSISTENT:
-            lines.append(f"      torch::Tensor local_{_cpp_name(gradient.input_name)};")
-    loop = program.loop_axis
-    loop_name = _cpp_name(loop.axis)
+        if gradient.lifetime is not LocalLifetime.PERSISTENT:
+            continue
+        g_cpp = _cpp_name(gradient.input_name)
+        direct_mode = direct_by_input.get(gradient.input_name)
+        if direct_mode == "accumulate":
+            if gradient.commit_mode is CommitMode.STORE:
+                lines.append(f"      auto local_{g_cpp} = grad_{g_cpp};")
+                for axis in gradient.axes:
+                    if axis in prog_axes_map and prog_axes_map[axis].count > 1:
+                        dimension = gradient.axes.index(axis)
+                        axis_name = _cpp_name(axis)
+                        lines.append(
+                            f"      local_{g_cpp} = local_{g_cpp}.narrow({dimension}, "
+                            f"start_{axis_name}, size_{axis_name});"
+                        )
+            else:
+                node = region.nodes[dict(region.results)[gradient.result_name]]
+                local_dims = ", ".join(
+                    f"size_{_cpp_name(ax)}" if ax in prog_axes_map else str(sizes[ax])
+                    for ax in gradient.axes
+                )
+                lines.append(
+                    f"      auto local_{g_cpp} = at::zeros({{{local_dims}}}, "
+                    f"at::TensorOptions().dtype({_CPP_DTYPE[node.dtype]}));"
+                )
+        else:
+            lines.append(f"      torch::Tensor local_{g_cpp};")
+
     lines.extend(
         (
             f"      for (int64_t start_{loop_name} = 0; start_{loop_name} < {loop.extent}; start_{loop_name} += {loop.tile}) {{",
             f"        const int64_t size_{loop_name} = std::min<int64_t>({loop.tile}, {loop.extent} - start_{loop_name});",
         )
     )
-    scheduled_axes = {axis.axis: axis for axis in (*program.program_axes, loop)}
-    bwd_axis_bounds = {
-        axis: (f"start_{_cpp_name(axis)}", f"(start_{_cpp_name(axis)} + size_{_cpp_name(axis)} - 1)")
-        for axis in scheduled_axes
-    }
-    bwd_mask_guard = _cpu_tile_mask_guard(region, bwd_axis_bounds, sizes)
     if bwd_mask_guard is not None:
         lines.append(f"        if (!{bwd_mask_guard}) continue;")
+
+    arg_exprs: list[str] = []
     for binding in program.arguments:
         variable = _cpp_name(binding.name)
-        lines.append(f"        auto tile_{variable} = {variable};")
-        for axis in binding.sliced_axes:
-            dimension = binding.axes.index(axis)
-            axis_name = _cpp_name(axis)
+        has_prog_slice = any(
+            ax != loop.axis and prog_axes_map[ax].count > 1
+            for ax in binding.sliced_axes
+        )
+        base_expr = f"base_{variable}" if has_prog_slice else variable
+        if loop.axis in binding.sliced_axes and loop.count > 1:
+            dimension = binding.axes.index(loop.axis)
             lines.append(
-                f"        tile_{variable} = tile_{variable}.narrow({dimension}, "
-                f"start_{axis_name}, size_{axis_name});"
+                f"        auto tile_{variable} = {base_expr}.narrow({dimension}, "
+                f"start_{loop_name}, size_{loop_name});"
             )
+            arg_exprs.append(f"tile_{variable}")
+        else:
+            arg_exprs.append(base_expr)
+
+    dest_call_args: list[str] = []
+    for gradient in program.gradients:
+        direct_mode = direct_by_input.get(gradient.input_name)
+        if direct_mode is None:
+            continue
+        g_cpp = _cpp_name(gradient.input_name)
+        if direct_mode == "accumulate":
+            dest_call_args.append(f"local_{g_cpp}")
+        elif direct_mode == "store":
+            dest_var = f"destination_{g_cpp}"
+            lines.append(f"        auto {dest_var} = grad_{g_cpp};")
+            for axis in gradient.axes:
+                if axis not in scheduled_axes:
+                    continue
+                if axis in prog_axes_map and prog_axes_map[axis].count == 1:
+                    continue
+                if axis == loop.axis and loop.count == 1:
+                    continue
+                dimension = gradient.axes.index(axis)
+                axis_name = _cpp_name(axis)
+                lines.append(
+                    f"        {dest_var} = {dest_var}.narrow({dimension}, "
+                    f"start_{axis_name}, size_{axis_name});"
+                )
+            dest_call_args.append(dest_var)
+
     region_index_axes = _region_index_axes(region)
-    call_arg_list = [
-        f"tile_{_cpp_name(binding.name)}" for binding in program.arguments
-    ]
+    call_arg_list = list(arg_exprs)
     call_arg_list.extend(
         f"start_{_cpp_name(axis)}" if axis in scheduled_axes else "0"
         for axis in region_index_axes
     )
+    call_arg_list.extend(dest_call_args)
     call_arguments = ", ".join(call_arg_list)
+
+    def destination_lines(gradient, source: str, indent: str) -> list[str]:
+        destination = f"destination_{_cpp_name(gradient.input_name)}"
+        result = [
+            f"{indent}auto {destination} = grad_{_cpp_name(gradient.input_name)};"
+        ]
+        for axis in gradient.axes:
+            if axis not in scheduled_axes:
+                continue
+            if axis in prog_axes_map and prog_axes_map[axis].count == 1:
+                continue
+            if axis == loop.axis and loop.count == 1:
+                continue
+            dimension = gradient.axes.index(axis)
+            axis_name = _cpp_name(axis)
+            result.append(
+                f"{indent}{destination} = {destination}.narrow({dimension}, "
+                f"start_{axis_name}, size_{axis_name});"
+            )
+        if gradient.commit_mode is CommitMode.STORE:
+            result.append(f"{indent}{destination}.copy_({source});")
+        elif gradient.commit_mode is CommitMode.ATOMIC_ADD_RELAXED:
+            result.append(f"{indent}atomic_add_relaxed({destination}, {source});")
+        else:
+            raise ValueError("scheduled write policy is unresolved")
+        return result
+
+    active_cond_axes = [
+        axis for axis in scheduled_axes
+        if (axis in prog_axes_map and prog_axes_map[axis].count > 1)
+        or (axis == loop.axis and loop.count > 1)
+    ]
     for index, (name, shape) in enumerate(zip(variant_names, local_sizes, strict=True)):
         conditions = (
             " && ".join(
-                f"size_{_cpp_name(axis)} == {shape[axis]}" for axis in scheduled_axes
+                f"size_{_cpp_name(axis)} == {shape[axis]}" for axis in active_cond_axes
             )
             or "true"
         )
         keyword = "if" if index == 0 else "else if"
         lines.append(f"        {keyword} ({conditions}) {{")
-        lines.append(f"          auto partial = {name}({call_arguments});")
-
-        def destination_lines(gradient, source: str, indent: str) -> list[str]:
-            destination = f"destination_{_cpp_name(gradient.input_name)}"
-            result = [
-                f"{indent}auto {destination} = grad_{_cpp_name(gradient.input_name)};"
-            ]
-            for axis in gradient.axes:
-                if axis not in scheduled_axes:
-                    continue
-                dimension = gradient.axes.index(axis)
-                axis_name = _cpp_name(axis)
-                result.append(
-                    f"{indent}{destination} = {destination}.narrow({dimension}, "
-                    f"start_{axis_name}, size_{axis_name});"
-                )
-            if gradient.commit_mode is CommitMode.STORE:
-                result.append(f"{indent}{destination}.copy_({source});")
-            elif gradient.commit_mode is CommitMode.ATOMIC_ADD_RELAXED:
-                result.append(f"{indent}atomic_add_relaxed({destination}, {source});")
-            else:
-                raise ValueError("scheduled write policy is unresolved")
-            return result
+        needs_partial = any(
+            direct_by_input.get(g.input_name) is None for g in program.gradients
+        )
+        if needs_partial:
+            lines.append(f"          auto partial = {name}({call_arguments});")
+        else:
+            lines.append(f"          (void){name}({call_arguments});")
 
         for gradient in program.gradients:
+            if direct_by_input.get(gradient.input_name) is not None:
+                continue
             result_index = result_indices[gradient.result_name]
             source = f"partial[{result_index}]"
             local = f"local_{_cpp_name(gradient.input_name)}"
             if gradient.lifetime is LocalLifetime.PERSISTENT:
                 if loop.count == 1:
-                    # No later update: borrowing the partial until its commit is safe.
                     lines.append(f"          {local} = {source};")
                 else:
-                    # Region results can alias borrowed arguments; establish a
-                    # private accumulator before subsequent in-place additions.
                     lines.append(f"          if (!{local}.defined()) {local} = {source}.clone();")
                     lines.append(f"          else {local}.add_({source});")
             else:
                 lines.extend(destination_lines(gradient, source, "          "))
         lines.append("        }")
-    lines.append(
-        '        else { TORCH_CHECK(false, "missing scheduled tile variant"); }'
-    )
+    if len(local_sizes) > 1 or active_cond_axes:
+        lines.append(
+            '        else { TORCH_CHECK(false, "missing scheduled tile variant"); }'
+        )
     lines.append("      }")
     for gradient in program.gradients:
-        if gradient.lifetime is LocalLifetime.PERSISTENT:
-            local = f"local_{_cpp_name(gradient.input_name)}"
-            if bwd_mask_guard is not None:
-                dest_var = f"destination_{_cpp_name(gradient.input_name)}"
-                lines.append(f"      if ({local}.defined()) {{")
-                lines.extend(destination_lines(gradient, local, "        "))
-                lines.append("      } else {")
-                lines.append(f"        auto {dest_var} = grad_{_cpp_name(gradient.input_name)};")
-                for axis in gradient.axes:
-                    if axis not in scheduled_axes:
-                        continue
-                    dimension = gradient.axes.index(axis)
-                    axis_name = _cpp_name(axis)
-                    lines.append(
-                        f"        {dest_var} = {dest_var}.narrow({dimension}, "
-                        f"start_{axis_name}, size_{axis_name});"
-                    )
-                lines.append(f"        {dest_var}.zero_();")
-                lines.append("      }")
-            else:
+        if gradient.lifetime is not LocalLifetime.PERSISTENT:
+            continue
+        direct_mode = direct_by_input.get(gradient.input_name)
+        if direct_mode == "accumulate":
+            if gradient.commit_mode is CommitMode.ATOMIC_ADD_RELAXED:
+                local = f"local_{_cpp_name(gradient.input_name)}"
                 lines.extend(destination_lines(gradient, local, "      "))
+            continue
+        local = f"local_{_cpp_name(gradient.input_name)}"
+        if bwd_mask_guard is not None:
+            lines.append(f"      if ({local}.defined()) {{")
+            lines.extend(destination_lines(gradient, local, "        "))
+            lines.append("      }")
+        else:
+            lines.extend(destination_lines(gradient, local, "      "))
     lines.extend(("    }", "  };"))
     if program_count == 1:
         # A serial owner can still use intra-op parallelism inside its GEMMs
@@ -355,6 +486,7 @@ class _ForwardScheduleUsage:
     uses_raw_identity: bool
     uses_combine_carriers: bool
     uses_combine_many: bool
+    uses_parallel_fold: bool
 
     @property
     def uses_identity_region(self) -> bool:
@@ -365,30 +497,52 @@ class _ForwardScheduleUsage:
         return self.uses_combine_carriers or self.uses_combine_many
 
 
-def _analyze_forward_schedule_usage(scheduled: CpuScheduledPlan) -> _ForwardScheduleUsage:
+def _analyze_forward_schedule_usage(
+    scheduled: CpuScheduledPlan,
+    *,
+    has_tile_mask: bool = False,
+) -> _ForwardScheduleUsage:
     uses_leaf_map = False
     uses_accumulate = False
     uses_initial_state = False
     uses_raw_identity = False
     uses_combine_carriers = False
     uses_combine_many = False
+    uses_parallel_fold = False
 
     def visit(expr: CpuExpr) -> None:
         nonlocal uses_leaf_map, uses_accumulate, uses_initial_state
-        nonlocal uses_combine_carriers, uses_combine_many
+        nonlocal uses_combine_carriers, uses_combine_many, uses_parallel_fold
         if isinstance(expr, CpuLeaf):
             uses_leaf_map = True
         elif isinstance(expr, CpuLoop) and expr.operation == "carrier_fold":
+            if expr.iteration.loop.value == "parallel" and expr.iteration.count > 1:
+                uses_parallel_fold = True
             if (
                 expr.iteration.loop.value != "parallel"
                 and expr.topology is FoldTopology.ONLINE
             ):
-                uses_initial_state = True
                 if isinstance(expr.body, CpuLeaf):
-                    uses_accumulate = True
+                    if expr.iteration.count <= 1:
+                        uses_leaf_map = True
+                        if has_tile_mask:
+                            uses_initial_state = True
+                    elif has_tile_mask:
+                        uses_initial_state = True
+                        uses_accumulate = True
+                    else:
+                        uses_leaf_map = True
+                        uses_accumulate = True
                 else:
-                    uses_combine_carriers = True
-                    visit(expr.body)
+                    if expr.iteration.count <= 1 and not has_tile_mask:
+                        visit(expr.body)
+                    elif has_tile_mask:
+                        uses_initial_state = True
+                        uses_combine_carriers = True
+                        visit(expr.body)
+                    else:
+                        uses_combine_carriers = True
+                        visit(expr.body)
             else:
                 uses_combine_many = True
                 uses_combine_carriers = True
@@ -396,6 +550,8 @@ def _analyze_forward_schedule_usage(scheduled: CpuScheduledPlan) -> _ForwardSche
 
     root = scheduled.forward[0].bindings[0].expression
     if isinstance(root, CpuLoop) and root.operation == "map":
+        if root.iteration.loop.value == "parallel" and root.iteration.count > 1:
+            uses_parallel_fold = True
         visit(root.body)
         uses_combine_many = True
         uses_combine_carriers = True
@@ -407,6 +563,8 @@ def _analyze_forward_schedule_usage(scheduled: CpuScheduledPlan) -> _ForwardSche
             uses_raw_identity = True
     else:
         visit(root)
+    if has_tile_mask and uses_leaf_map:
+        uses_initial_state = True
     return _ForwardScheduleUsage(
         uses_leaf_map=uses_leaf_map,
         uses_accumulate=uses_accumulate,
@@ -414,6 +572,7 @@ def _analyze_forward_schedule_usage(scheduled: CpuScheduledPlan) -> _ForwardSche
         uses_raw_identity=uses_raw_identity,
         uses_combine_carriers=uses_combine_carriers,
         uses_combine_many=uses_combine_many,
+        uses_parallel_fold=uses_parallel_fold,
     )
 
 
@@ -500,11 +659,53 @@ def _emit_scheduled_forward_tile(
     parameters = ", ".join(param_list)
     lines = [f"std::vector<torch::Tensor> {function_name}({parameters}) {{"]
     input_indices = {name: index for index, name in enumerate(problem.spec.inputs)}
+    carrier_indices = {
+        name: index for index, (name, _) in enumerate(problem.map_fold.results)
+    }
+    carrier_nodes = {
+        name: problem.map_fold.nodes[node_id]
+        for name, node_id in problem.map_fold.results
+    }
+    fwd_bounds = {fold_axis: ("start", "(start + extent - 1)")}
+    for axis in driver_index_axes:
+        ax_name = _cpp_name(axis)
+        fwd_bounds[axis] = (f"offset_{ax_name}", f"(offset_{ax_name} + {sizes[axis]} - 1)")
+    map_guard = _cpu_tile_mask_guard(problem.map_fold, fwd_bounds, sizes)
+    acc_guard = _cpu_tile_mask_guard(problem.map_fold_combine, fwd_bounds, sizes)
+
+    if usage.uses_initial_state:
+        identity_indices = {
+            name: index
+            for index, (name, _) in enumerate(problem.execution_identity.results)
+        }
+        identity_nodes = dict(problem.execution_identity.results)
+        identity_parts = []
+        for name, node_id in problem.map_fold.results:
+            carrier = problem.map_fold.nodes[node_id]
+            identity_node = problem.execution_identity.nodes[identity_nodes[name]]
+            aligned = _align(
+                f"identity[{identity_indices[name]}]", identity_node.axes, carrier.axes
+            )
+            identity_parts.append(
+                f"({aligned}).expand({_axes_literal(carrier.axes, sizes)})"
+            )
+        identity_values = ", ".join(identity_parts)
+        lines.extend(
+            (
+                "  auto initial_state = [&]() -> std::vector<torch::Tensor> {",
+                f"    auto identity = {identity_name}();",
+                f"    return {{{identity_values}}};",
+                "  };",
+            )
+        )
+
     if usage.uses_leaf_map:
         lines.append(
             "  auto run_map_fold = [&](int64_t start, int64_t extent) "
             "-> std::vector<torch::Tensor> {"
         )
+        if map_guard is not None and usage.uses_initial_state:
+            lines.append(f"    if (!{map_guard}) return initial_state();")
         for index, (name, spec) in enumerate(problem.spec.inputs.items()):
             variable = _cpp_name(name)
             if fold_axis in spec.axes:
@@ -538,23 +739,11 @@ def _emit_scheduled_forward_tile(
             )
         )
 
-    carrier_indices = {
-        name: index for index, (name, _) in enumerate(problem.map_fold.results)
-    }
-    carrier_nodes = {
-        name: problem.map_fold.nodes[node_id]
-        for name, node_id in problem.map_fold.results
-    }
     if usage.uses_accumulate:
         lines.append(
             "  auto run_map_fold_combine = [&](int64_t start, int64_t extent, "
             "const std::vector<torch::Tensor>& state) -> std::vector<torch::Tensor> {"
         )
-        fwd_bounds = {fold_axis: ("start", "(start + extent - 1)")}
-        for axis in driver_index_axes:
-            ax_name = _cpp_name(axis)
-            fwd_bounds[axis] = (f"offset_{ax_name}", f"(offset_{ax_name} + {sizes[axis]} - 1)")
-        acc_guard = _cpu_tile_mask_guard(problem.map_fold_combine, fwd_bounds, sizes)
         if acc_guard is not None:
             lines.append(f"    if (!{acc_guard}) return state;")
         for index, (name, spec) in enumerate(problem.spec.inputs.items()):
@@ -618,31 +807,6 @@ def _emit_scheduled_forward_tile(
             )
         lines.extend(
             ('    TORCH_CHECK(false, "missing scheduled accumulate tile variant");', "  };")
-        )
-    if usage.uses_initial_state:
-        identity_indices = {
-            name: index
-            for index, (name, _) in enumerate(problem.execution_identity.results)
-        }
-        identity_nodes = dict(problem.execution_identity.results)
-        identity_parts = []
-        for name, node_id in problem.map_fold.results:
-            carrier = problem.map_fold.nodes[node_id]
-            identity_node = problem.execution_identity.nodes[identity_nodes[name]]
-            aligned = _align(
-                f"identity[{identity_indices[name]}]", identity_node.axes, carrier.axes
-            )
-            identity_parts.append(
-                f"({aligned}).expand({_axes_literal(carrier.axes, sizes)})"
-            )
-        identity_values = ", ".join(identity_parts)
-        lines.extend(
-            (
-                "  auto initial_state = [&]() -> std::vector<torch::Tensor> {",
-                f"    auto identity = {identity_name}();",
-                f"    return {{{identity_values}}};",
-                "  };",
-            )
         )
     if usage.uses_combine_carriers:
         combine_arguments = []
@@ -725,23 +889,54 @@ def _emit_scheduled_forward_tile(
                 and expression.topology is FoldTopology.ONLINE
             ):
                 grain = expression.iteration.grain
+                has_mask = (map_guard is not None) or (acc_guard is not None)
                 if isinstance(expression.body, CpuLeaf):
                     if not isinstance(expression.body.expression, MapFoldRegion):
                         raise TypeError("online fold leaf must call map_fold")
-                    update = (
-                        "state = run_map_fold_combine(start + offset, local, state);"
-                    )
+                    if expression.iteration.count <= 1:
+                        body = ["    return run_map_fold(start, extent);"]
+                    elif has_mask:
+                        body = [
+                            "    auto state = initial_state();",
+                            f"    for (int64_t offset = 0; offset < extent; offset += {grain}) {{",
+                            f"      const int64_t local = std::min<int64_t>({grain}, extent - offset);",
+                            "      state = run_map_fold_combine(start + offset, local, state);",
+                            "    }",
+                            "    return state;",
+                        ]
+                    else:
+                        body = [
+                            f"    const int64_t first_local = std::min<int64_t>({grain}, extent);",
+                            "    auto state = run_map_fold(start, first_local);",
+                            f"    for (int64_t offset = {grain}; offset < extent; offset += {grain}) {{",
+                            f"      const int64_t local = std::min<int64_t>({grain}, extent - offset);",
+                            "      state = run_map_fold_combine(start + offset, local, state);",
+                            "    }",
+                            "    return state;",
+                        ]
                 else:
                     child = emit_expression(expression.body)
-                    update = f"state = combine_carriers(state, {child}(start + offset, local));"
-                body = [
-                    "    auto state = initial_state();",
-                    f"    for (int64_t offset = 0; offset < extent; offset += {grain}) {{",
-                    f"      const int64_t local = std::min<int64_t>({grain}, extent - offset);",
-                    f"      {update}",
-                    "    }",
-                    "    return state;",
-                ]
+                    if expression.iteration.count <= 1 and not has_mask:
+                        body = [f"    return {child}(start, extent);"]
+                    elif has_mask:
+                        body = [
+                            "    auto state = initial_state();",
+                            f"    for (int64_t offset = 0; offset < extent; offset += {grain}) {{",
+                            f"      const int64_t local = std::min<int64_t>({grain}, extent - offset);",
+                            f"      state = combine_carriers(state, {child}(start + offset, local));",
+                            "    }",
+                            "    return state;",
+                        ]
+                    else:
+                        body = [
+                            f"    const int64_t first_local = std::min<int64_t>({grain}, extent);",
+                            f"    auto state = {child}(start, first_local);",
+                            f"    for (int64_t offset = {grain}; offset < extent; offset += {grain}) {{",
+                            f"      const int64_t local = std::min<int64_t>({grain}, extent - offset);",
+                            f"      state = combine_carriers(state, {child}(start + offset, local));",
+                            "    }",
+                            "    return state;",
+                        ]
                 definition = [
                     f"  std::function<std::vector<torch::Tensor>(int64_t, int64_t)> {name};",
                     f"  {name} = [&](int64_t start, int64_t extent) {{",
@@ -927,12 +1122,16 @@ def _emit_scheduled_forward(
         extent_choices.append((tile,) if remainder == 0 else (tile, remainder))
     owner_shapes = tuple(itertools.product(*extent_choices)) if owner_axes else ((),)
 
-    usage = _analyze_forward_schedule_usage(scheduled)
+    has_tile_mask = (
+        discover_tile_mask(problem.map_fold) is not None
+        or discover_tile_mask(problem.map_fold_combine) is not None
+    )
+    usage = _analyze_forward_schedule_usage(scheduled, has_tile_mask=has_tile_mask)
     fold_axis = problem.spec.fold_axes[0]
     owner_count = math.prod(
         math.ceil(sizes[axis] / tile_sizes[axis]) for axis in owner_axes
     )
-    serial_regions = owner_count > 1
+    serial_regions = (owner_count > 1) or usage.uses_parallel_fold
     functions: list[str] = []
     tile_functions: dict[tuple[int, ...], str] = {}
     prefix_count: int | None = None

@@ -489,6 +489,11 @@ def test_causal_attention_fuses_and_matches_autograd():
         return LWSFactor(log_weight=masked, value=inputs["value"])
 
     program = op.lower(backward=True)
+    from cutilereduce.experimental.ir.passes import discover_tile_mask
+
+    assert discover_tile_mask(program.map_fold) is not None
+    assert discover_tile_mask(program.map_fold_combine) is not None
+    assert discover_tile_mask(program.map_finalize_map_vjp) is not None
     fwd_fusion = RegionFusion(program.map_fold)
     assert [step.kind for step in fwd_fusion.steps] == ["gemm", "pipeline", "gemm"]
     bwd_fusion = RegionFusion(program.map_finalize_map_vjp)
@@ -501,6 +506,7 @@ def test_causal_attention_fuses_and_matches_autograd():
         {"h": 1, "l": 35, "r": 35, "dqk": 16, "dv": 12},
         backward=True,
         schedule=CpuScheduleConfig(chunk_sizes=(("l", 16), ("r", 16))),
+        backward_schedule=CpuScheduleConfig(chunk_sizes=(("l", 16), ("r", 16))),
     )
     torch.manual_seed(3)
     q = torch.randn(1, 35, 16, requires_grad=True)
@@ -555,3 +561,38 @@ def test_diagonal_indexed_gather_matches_reference():
     mat = torch.randn(29, 29)
     actual = compiled(mat)
     torch.testing.assert_close(actual, torch.diagonal(mat), rtol=1e-5, atol=1e-6)
+
+
+def test_discover_tile_mask_rejects_partially_unmasked_product():
+    from cutilereduce.experimental import (
+        Add,
+        FoldSpec,
+        LogSumExp,
+        Product,
+        TensorSpec,
+        fold,
+    )
+    from cutilereduce.experimental.algebra.add import ScalarRecord
+    from cutilereduce.experimental.ir import axis_index, where
+    from cutilereduce.experimental.ir.passes import discover_tile_mask
+
+    spec = FoldSpec(
+        {"matrix": TensorSpec(("l", "r"), "float32")},
+        batch_axes=("l",),
+        fold_axes=("r",),
+    )
+    alg = Product(normalizer=LogSumExp(), diag=Add())
+
+    @fold(spec=spec, algebra=alg, read=lambda s: s["normalizer"].value - s["diag"].value)
+    def op(inputs):
+        return alg.value(
+            normalizer=ScalarRecord(value=inputs["matrix"]),
+            diag=ScalarRecord(
+                value=where(axis_index("r") == axis_index("l"), inputs["matrix"], 0.0)
+            ),
+        )
+
+    program = op.lower(backward=True)
+    assert discover_tile_mask(program.map_fold) is None
+    assert discover_tile_mask(program.map_fold_combine) is None
+    assert discover_tile_mask(program.map_finalize_map_vjp) is None

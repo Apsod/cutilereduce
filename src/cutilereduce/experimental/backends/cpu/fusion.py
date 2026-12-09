@@ -1041,6 +1041,10 @@ class RegionFusion:
                     lines.append(f"{s_ind}    Vec a{i} = Vec(p{i}[{j_off}]);")
                 elif i in outer_contig_leaves:
                     lines.append(f"{s_ind}    Vec a{i} = Vec::loadu(p{i} + ({j_off}) + row0 + r_idx);")
+                elif self._is_contiguous_node(i) and val.axes == group.axes:
+                    lines.append(
+                        f"{s_ind}    {scalar} g{i}[Vec::size()]; for (int lane = 0; lane < Vec::size(); ++lane) g{i}[lane] = p{i}[(row0 + r_idx + lane) * {inner} + j]; Vec a{i} = Vec::loadu(g{i});"
+                    )
                 else:
                     row_off = offset(i, outer_axes, "(row0 + r_idx + lane)")
                     lines.append(

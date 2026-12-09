@@ -32,15 +32,126 @@ class TileMaskComparison:
     right: AxisAffineIndex
 
 
+def _region_noop_when_false(region: TensorRegion, cond_id: int) -> bool:
+    """Verify algebraically that when ``cond_id`` is False, the region is a tile no-op.
+
+    Every result must evaluate either to an additive/max identity (``0.0`` or ``-inf``)
+    or to a pass-through ``accumulator.*`` formal argument (for ``map_fold_combine``).
+    """
+    env: dict[int, object] = {cond_id: False}
+    acc_tokens: set[str] = set()
+    for name, arg_id in region.arguments:
+        if name.startswith("accumulator."):
+            tok = f"acc:{name}"
+            env[arg_id] = tok
+            acc_tokens.add(tok)
+
+    for node in region.nodes:
+        if node.id in env:
+            continue
+        op = node.op
+        if op == "domain_valid":
+            env[node.id] = True
+            continue
+        if op == "zero":
+            env[node.id] = 0.0
+            continue
+        if op in {"constant", "full"}:
+            env[node.id] = _attribute(node, "value")
+            continue
+        vals = [env.get(inp) for inp in node.inputs]
+        val: object = None
+        if op in {"where", "mask_identity"} and len(vals) == 3:
+            if vals[0] is True:
+                val = vals[1]
+            elif vals[0] is False:
+                val = vals[2]
+            elif vals[1] is not None and vals[1] == vals[2]:
+                val = vals[1]
+        elif op in {"stop_gradient", "cast"} and len(vals) == 1:
+            val = vals[0]
+        elif op in {"exp", "exp2"} and len(vals) == 1:
+            if vals[0] == float("-inf"):
+                val = 0.0
+            elif vals[0] == 0.0:
+                val = 1.0
+        elif op == "reduce_max" and len(vals) == 1 and vals[0] == float("-inf"):
+            val = float("-inf")
+        elif op == "reduce_sum" and len(vals) == 1 and vals[0] == 0.0:
+            val = 0.0
+        elif op == "contract" and len(vals) == 2 and (vals[0] == 0.0 or vals[1] == 0.0):
+            val = 0.0
+        elif (
+            op == "contract_accumulate"
+            and len(vals) == 3
+            and (vals[0] == 0.0 or vals[1] == 0.0)
+        ):
+            val = vals[2]
+        elif op == "multiply" and len(vals) == 2:
+            a, b = vals
+            if (a == 0.0 and b != float("-inf") and b != float("inf")) or (
+                b == 0.0 and a != float("-inf") and a != float("inf")
+            ):
+                val = 0.0
+            elif a == 1.0:
+                val = b
+            elif b == 1.0:
+                val = a
+            elif (
+                a == float("-inf")
+                and isinstance(b, int | float)
+                and not isinstance(b, bool)
+                and b > 0
+            ) or (
+                b == float("-inf")
+                and isinstance(a, int | float)
+                and not isinstance(a, bool)
+                and a > 0
+            ):
+                val = float("-inf")
+        elif op == "add" and len(vals) == 2:
+            a, b = vals
+            if a == 0.0:
+                val = b
+            elif b == 0.0:
+                val = a
+            elif a == float("-inf") or b == float("-inf"):
+                val = float("-inf")
+        elif op == "subtract" and len(vals) == 2:
+            a, b = vals
+            if b == 0.0:
+                val = a
+            elif a in acc_tokens and a == b:
+                val = 0.0
+            elif a == float("-inf") and b != float("-inf"):
+                val = float("-inf")
+        elif op in {"compare_not_equal", "compare_ne"} and len(vals) == 2:
+            if vals[0] == float("-inf") and vals[1] == float("-inf"):
+                val = False
+            elif vals[0] in acc_tokens and vals[1] == float("-inf"):
+                val = True
+        elif op in {"compare_greater", "compare_gt"} and len(vals) == 2:
+            # In online combine: compare_greater(acc_max, -inf); whether acc_max > -inf
+            # or acc_max == -inf, maximum(acc_max, -inf) == acc_max.
+            if vals[0] in acc_tokens and vals[1] == float("-inf"):
+                val = True
+            elif vals[0] == float("-inf") and vals[1] in acc_tokens:
+                val = False
+        if val is not None:
+            env[node.id] = val
+
+    if not region.results:
+        return False
+    for _, res_id in region.results:
+        rval = env.get(res_id)
+        if rval == 0.0 or rval == float("-inf") or rval in acc_tokens:
+            continue
+        return False
+    return True
+
+
 def discover_tile_mask(region: TensorRegion) -> TileMaskComparison | None:
     """Recognize one shared identity mask over affine logical coordinates."""
-    conditions = {node.inputs[0] for node in region.nodes if node.op == "mask_identity"}
-    if len(conditions) != 1:
-        return None
-    condition = region.nodes[conditions.pop()]
-    if not condition.op.startswith("compare_"):
-        return None
-
     def affine(node: TensorNode) -> AxisAffineIndex | None:
         if node.op == "axis_index":
             return AxisAffineIndex(str(node.attribute("axis")))
@@ -66,11 +177,39 @@ def discover_tile_mask(region: TensorRegion) -> TileMaskComparison | None:
             return AxisAffineIndex(left.axis, left.offset - right.offset)
         return None
 
-    left = affine(region.nodes[condition.inputs[0]])
-    right = affine(region.nodes[condition.inputs[1]])
-    if left is None or right is None:
-        return None
-    return TileMaskComparison(condition.op.removeprefix("compare_"), left, right)
+    def parse_comparison(cond_id: int) -> TileMaskComparison | None:
+        condition = region.nodes[cond_id]
+        if not condition.op.startswith("compare_"):
+            return None
+        left = affine(region.nodes[condition.inputs[0]])
+        right = affine(region.nodes[condition.inputs[1]])
+        if left is None or right is None:
+            return None
+        return TileMaskComparison(condition.op.removeprefix("compare_"), left, right)
+
+    conditions = {node.inputs[0] for node in region.nodes if node.op == "mask_identity"}
+    if len(conditions) == 1:
+        parsed = parse_comparison(next(iter(conditions)))
+        if parsed is not None:
+            return parsed
+
+    # Fallback: recognize user-written affine index masks (e.g. causal where(r <= l, scores, -inf))
+    # when setting the comparison to False algebraically makes the entire region a no-op.
+    candidate_conds = {
+        node.inputs[0]
+        for node in region.nodes
+        if node.op == "where"
+        and len(node.inputs) == 3
+        and region.nodes[node.inputs[0]].op.startswith("compare_")
+    }
+    valid_matches: list[TileMaskComparison] = []
+    for cond_id in sorted(candidate_conds):
+        parsed = parse_comparison(cond_id)
+        if parsed is not None and _region_noop_when_false(region, cond_id):
+            valid_matches.append(parsed)
+    if len(valid_matches) == 1:
+        return valid_matches[0]
+    return None
 
 
 @dataclass(frozen=True)
