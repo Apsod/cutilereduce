@@ -218,6 +218,214 @@ class _Builder:
         return value
 
 
+def lower_forward_stage(
+    problem: Any,
+    sizes: dict[str, int],
+    *,
+    tiles: dict[str, int],
+    full_fold: bool = False,
+    name: str | None = None,
+) -> TiledStage:
+    """Build a target-neutral single-owner forward TiledStage (online or full-fold)."""
+    if set(sizes) != set(problem.spec.axes):
+        raise ValueError("sizes must define every logical axis exactly once")
+    owner_names = problem.spec.batch_axes
+    fold_names = problem.spec.fold_axes
+    if len(fold_names) != 1:
+        raise NotImplementedError("the first tiled stage supports one fold axis")
+    fold_axis_name = fold_names[0]
+    if full_fold and tiles.get(fold_axis_name, sizes[fold_axis_name]) != sizes[fold_axis_name]:
+        raise ValueError(
+            "FoldMode.FULL requires the fold tile to equal the logical fold extent"
+        )
+
+    def axis(axis_name: str) -> ScheduledAxis:
+        return ScheduledAxis(
+            axis_name, min(tiles.get(axis_name, sizes[axis_name]), sizes[axis_name]), sizes[axis_name]
+        )
+
+    scheduled = (*owner_names, fold_axis_name)
+    arguments = tuple(
+        TileBinding(
+            input_name,
+            spec.axes,
+            spec.dtype,
+            tuple(value for value in scheduled if value in spec.axes),
+        )
+        for input_name, spec in problem.spec.inputs.items()
+    )
+    builder = _Builder()
+    parameters = tuple(
+        builder.value(binding.name, binding.axes, binding.dtype)
+        for binding in arguments
+    )
+    visible = tuple(
+        builder.value(
+            result_name,
+            problem.project_output.nodes[node_id].axes,
+            problem.project_output.nodes[node_id].dtype,
+        )
+        for result_name, node_id in problem.project_output.results
+    )
+    commits = tuple(
+        ScheduledOperation("store", (item,), (), (("destination", item.name),))
+        for item in visible
+    )
+    owner_partitions = tuple(
+        AxisPartition(axis_name, sizes[axis_name], axis(axis_name).tile, axis(axis_name).count)
+        for axis_name in owner_names
+    )
+
+    if full_fold:
+        folded_state = tuple(
+            builder.value(
+                f"folded.{result_name}",
+                problem.map_fold.nodes[node_id].axes,
+                problem.map_fold.nodes[node_id].dtype,
+            )
+            for result_name, node_id in problem.map_fold.results
+        )
+        initialization = (
+            ScheduledOperation(
+                "call_region",
+                parameters,
+                folded_state,
+                (
+                    ("region", "map_fold"),
+                    ("domain_axes", (*owner_names, fold_axis_name)),
+                ),
+            ),
+        )
+        epilogue = (
+            ScheduledOperation(
+                "call_region",
+                folded_state,
+                visible,
+                (("region", "project_output"),),
+            ),
+        )
+        return TiledStage(
+            name or "single_tile_full_fold",
+            tuple(axis(axis_name) for axis_name in owner_names),
+            arguments,
+            parameters,
+            initialization,
+            None,
+            epilogue,
+            commits,
+            owner_partitions
+            + (
+                AxisPartition(
+                    fold_axis_name,
+                    sizes[fold_axis_name],
+                    sizes[fold_axis_name],
+                    1,
+                ),
+            ),
+        )
+
+    identity_outputs = tuple(
+        builder.value(
+            f"initial.{result_name}",
+            problem.execution_identity.nodes[node_id].axes,
+            problem.execution_identity.nodes[node_id].dtype,
+        )
+        for result_name, node_id in problem.execution_identity.results
+    )
+    initialization = (
+        ScheduledOperation(
+            "call_region",
+            (),
+            identity_outputs,
+            (("region", "execution_identity"),),
+        ),
+    )
+    accumulator_arguments = tuple(
+        (arg_name, node_id)
+        for arg_name, node_id in problem.map_fold_combine.arguments
+        if arg_name.startswith("accumulator.")
+    )
+    carry_arguments = tuple(
+        builder.value(
+            f"iter.{arg_name.removeprefix('accumulator.')}",
+            problem.map_fold_combine.nodes[node_id].axes,
+            problem.map_fold_combine.nodes[node_id].dtype,
+        )
+        for arg_name, node_id in accumulator_arguments
+    )
+    next_state = tuple(
+        builder.value(
+            f"next.{result_name}",
+            problem.map_fold_combine.nodes[node_id].axes,
+            problem.map_fold_combine.nodes[node_id].dtype,
+        )
+        for result_name, node_id in problem.map_fold_combine.results
+    )
+    final_state = tuple(
+        builder.value(
+            f"final.{result_name}",
+            item.signature.axes,
+            item.signature.dtype,
+        )
+        for result_name, item in zip(
+            (result_name for result_name, _ in problem.execution_identity.results),
+            identity_outputs,
+            strict=True,
+        )
+    )
+    loop = ScheduledLoop(
+        axis(fold_axis_name),
+        tuple(
+            LoopCarry(initial, argument, yielded, result)
+            for initial, argument, yielded, result in zip(
+                identity_outputs,
+                carry_arguments,
+                next_state,
+                final_state,
+                strict=True,
+            )
+        ),
+        (
+            ScheduledOperation(
+                "call_region",
+                (*parameters, *carry_arguments),
+                next_state,
+                (
+                    ("region", "map_fold_combine"),
+                    ("domain_axes", (*owner_names, fold_axis_name)),
+                ),
+            ),
+        ),
+    )
+    epilogue = (
+        ScheduledOperation(
+            "call_region",
+            final_state,
+            visible,
+            (("region", "project_output"),),
+        ),
+    )
+    return TiledStage(
+        name or "single_owner_tiled_fold",
+        tuple(axis(axis_name) for axis_name in owner_names),
+        arguments,
+        parameters,
+        initialization,
+        loop,
+        epilogue,
+        commits,
+        owner_partitions
+        + (
+            AxisPartition(
+                fold_axis_name,
+                sizes[fold_axis_name],
+                axis(fold_axis_name).tile,
+                1,
+            ),
+        ),
+    )
+
+
 def lower_backward_stage(program: ScheduledBackwardProgram) -> TiledStage:
     """Turn named accumulation into explicit loop arguments and yielded values."""
     builder = _Builder()
@@ -430,4 +638,5 @@ __all__ = [
     "format_tiled_stage",
     "liveness",
     "lower_backward_stage",
+    "lower_forward_stage",
 ]

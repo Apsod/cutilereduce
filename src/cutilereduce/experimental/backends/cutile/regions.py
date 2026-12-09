@@ -5,6 +5,10 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from cutilereduce.experimental.ir.contraction import (
+    ContractionOperandView,
+    plan_contraction,
+)
 from cutilereduce.experimental.ir.core import (
     ContractionAxes,
     ContractionPrecision,
@@ -139,50 +143,52 @@ def _contract(
             result = f"({acc}) + ({result})"
         return result
 
-    batch = partition.batch
-    lhs_order = (*batch, *partition.lhs_free, *partition.reduce)
-    rhs_order = (*batch, *partition.rhs_free, *partition.reduce)
-    rhs_direct_order = (*batch, *partition.reduce, *partition.rhs_free)
-
-    def reorder(value: str, source: tuple[str, ...], target: tuple[str, ...]) -> str:
-        if source == target:
-            return value
-        permutation = tuple(source.index(axis) for axis in target)
-        return f"ct.permute({value}, {_tuple(permutation)})"
-
-    lhs = reorder(inputs[0], input_nodes[0].axes, lhs_order)
-    # MMA consumes its RHS as KxN. When the logical producer already carries
-    # that order, retain it instead of permuting to NxK only to transpose it
-    # back. Score contractions normally use the fallback; the LWS numerator's
-    # value input is naturally KxN.
-    rhs_is_direct = input_nodes[1].axes == rhs_direct_order
-    rhs = reorder(
-        inputs[1], input_nodes[1].axes, rhs_direct_order if rhs_is_direct else rhs_order
+    local_sizes = {axis: tiles.get(axis, sizes[axis]) for axis in sizes}
+    local_sizes.update(tiles)
+    plan = plan_contraction(
+        node,
+        input_nodes,
+        local_sizes,
+        squeeze_unit_batch=False,
+        squeeze_unit_axes=False,
+        allow_lhs_transpose=False,
     )
-    if precision is not None and precision.operand_dtype is not None:
-        operand = _CT_DTYPE[precision.operand_dtype]
-        if input_nodes[0].dtype != precision.operand_dtype:
-            lhs = f"({lhs}).astype({operand})"
-        if input_nodes[1].dtype != precision.operand_dtype:
-            rhs = f"({rhs}).astype({operand})"
-    batch_size = _product(_shape(batch, sizes, tiles))
-    batch_shape = (batch_size,) if batch else ()
-    m = _product(_shape(partition.lhs_free, sizes, tiles))
-    n = _product(_shape(partition.rhs_free, sizes, tiles))
-    k = _product(_shape(partition.reduce, sizes, tiles))
-    lhs = f"ct.reshape({lhs}, {_tuple((*batch_shape, m, k))})"
-    rhs_shape = (*batch_shape, k, n) if rhs_is_direct else (*batch_shape, n, k)
-    rhs = f"ct.reshape({rhs}, {_tuple(rhs_shape)})"
-    if not rhs_is_direct:
-        rhs = f"ct.transpose({rhs})" if not batch else f"ct.transpose({rhs}, 1, 2)"
+
+    def render_operand(value: str, view: ContractionOperandView) -> str:
+        result = value
+        if view.mode == "permute":
+            assert view.permutation is not None
+            result = f"ct.permute({result}, {_tuple(view.permutation)})"
+        if (
+            plan.precision is not None
+            and plan.precision.operand_dtype is not None
+            and view.source_dtype != plan.precision.operand_dtype
+        ):
+            result = f"({result}).astype({_CT_DTYPE[plan.precision.operand_dtype]})"
+        if view.mode == "transpose":
+            assert view.transposed_shape is not None
+            result = f"ct.reshape({result}, {_tuple(view.transposed_shape)})"
+            return (
+                f"ct.transpose({result}, 1, 2)"
+                if plan.use_batched
+                else f"ct.transpose({result})"
+            )
+        return f"ct.reshape({result}, {_tuple(view.shape)})"
+
+    lhs = render_operand(inputs[0], plan.lhs)
+    rhs = render_operand(inputs[1], plan.rhs)
     accumulator = (
-        f"ct.reshape({inputs[2]}, {_tuple((*batch_shape, m, n))})"
+        f"ct.reshape({inputs[2]}, {_tuple(plan.matrix_shape)})"
         if node.op == "contract_accumulate"
-        else f"ct.zeros({_tuple((*batch_shape, m, n))}, {_CT_DTYPE[node.dtype]})"
+        else f"ct.zeros({_tuple(plan.matrix_shape)}, {_CT_DTYPE[node.dtype]})"
     )
     result = f"ct.mma({lhs}, {rhs}, {accumulator})"
     result_shape = _shape(node.axes, sizes, tiles)
-    if result_shape != (*batch_shape, m, n):
+    if plan.output_permutation is not None:
+        if plan.canonical_shape != plan.matrix_shape:
+            result = f"ct.reshape({result}, {_tuple(plan.canonical_shape)})"
+        result = f"ct.permute({result}, {_tuple(plan.output_permutation)})"
+    elif result_shape != plan.matrix_shape:
         result = f"ct.reshape({result}, {_tuple(result_shape)})"
     return result
 

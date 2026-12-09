@@ -5,9 +5,12 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from cutilereduce.experimental.ir.contraction import (
+    ContractionOperandView,
+    plan_contraction,
+)
 from cutilereduce.experimental.ir.core import (
     ContractionAxes,
-    ContractionPrecision,
     TensorNode,
     TensorProgram,
     TensorRegion,
@@ -69,46 +72,26 @@ def _product(axes: tuple[str, ...], sizes: dict[str, int]) -> int:
     return math.prod(sizes[axis] for axis in axes)
 
 
-def _canonical_matrix_operand(
+def _render_operand_view(
     expression: str,
-    source_axes: tuple[str, ...],
-    batch_axes: tuple[str, ...],
-    row_axes: tuple[str, ...],
-    col_axes: tuple[str, ...],
-    shape: tuple[int, ...],
-    sizes: dict[str, int],
+    view: ContractionOperandView,
     *,
     use_batched: bool,
-    source_dtype: str,
     target_dtype: str,
 ) -> str:
-    """Permute and flatten a bounded region value for an ATen GEMM call."""
-    target_axes = (*batch_axes, *row_axes, *col_axes)
-    if set(source_axes) != set(target_axes) or len(source_axes) != len(target_axes):
-        raise ValueError(
-            "contraction operand axes do not match the contraction partition"
-        )
+    """Render a shared ContractionOperandView as an ATen view/permute expression."""
     result = expression
-    if source_dtype != target_dtype:
+    if view.source_dtype != target_dtype:
         result = f"({result}).to({_CPP_DTYPE[target_dtype]})"
-    active_source = tuple(a for a in source_axes if sizes[a] > 1)
-    active_batch = tuple(a for a in batch_axes if sizes[a] > 1)
-    active_rows = tuple(a for a in row_axes if sizes[a] > 1)
-    active_cols = tuple(a for a in col_axes if sizes[a] > 1)
-    if active_source == (*active_batch, *active_rows, *active_cols):
-        return f"({result}).reshape({_dims_literal(shape)})"
-    if (
-        active_rows
-        and active_cols
-        and active_source == (*active_batch, *active_cols, *active_rows)
-    ):
+    if view.mode == "direct":
+        return f"({result}).reshape({_dims_literal(view.shape)})"
+    if view.mode == "transpose":
+        assert view.transposed_shape is not None
         if use_batched:
-            transposed_shape = (shape[0], shape[2], shape[1])
-            return f"({result}).reshape({_dims_literal(transposed_shape)}).transpose(1, 2)"
-        transposed_shape = (shape[1], shape[0])
-        return f"({result}).reshape({_dims_literal(transposed_shape)}).t()"
-    permutation = tuple(source_axes.index(axis) for axis in target_axes)
-    return f"({result}).permute({_dims_literal(permutation)}).reshape({_dims_literal(shape)})"
+            return f"({result}).reshape({_dims_literal(view.transposed_shape)}).transpose(1, 2)"
+        return f"({result}).reshape({_dims_literal(view.transposed_shape)}).t()"
+    assert view.permutation is not None
+    return f"({result}).permute({_dims_literal(view.permutation)}).reshape({_dims_literal(view.shape)})"
 
 
 def _emit_contraction(
@@ -122,69 +105,39 @@ def _emit_contraction(
     destination: tuple[str, str] | None = None,
 ) -> str:
     """Lower a named-axis contraction to mm/bmm through canonical B/M/N/K."""
-    precision = _attr(node, "precision")
-    if precision is not None and not isinstance(precision, ContractionPrecision):
-        raise TypeError("contract node has invalid precision metadata")
-    if precision is not None and precision.operand_dtype is not None:
+    del partition
+    plan = plan_contraction(
+        node,
+        input_nodes,
+        sizes,
+        squeeze_unit_batch=True,
+        squeeze_unit_axes=True,
+    )
+    if plan.precision is not None and plan.precision.operand_dtype is not None:
         # CPU has no equivalent tensor-core instruction. Preserve the same
         # numerical contract by quantizing operands before the FP32 GEMM.
         inputs = [
-            f"(({value}).to({_CPP_DTYPE[precision.operand_dtype]}).to({_CPP_DTYPE[node.dtype]}))"
+            f"(({value}).to({_CPP_DTYPE[plan.precision.operand_dtype]}).to({_CPP_DTYPE[node.dtype]}))"
             for value in inputs[:2]
         ] + inputs[2:]
-    batch = partition.batch
-    lhs_free = partition.lhs_free
-    rhs_free = partition.rhs_free
-    reduce = partition.reduce
-    batch_size = _product(batch, sizes)
-    lhs_size = _product(lhs_free, sizes)
-    rhs_size = _product(rhs_free, sizes)
-    reduce_size = _product(reduce, sizes)
-    use_batched = batch_size > 1
-
-    if use_batched:
-        lhs_shape = (batch_size, lhs_size, reduce_size)
-        rhs_shape = (batch_size, reduce_size, rhs_size)
-    else:
-        lhs_shape = (lhs_size, reduce_size)
-        rhs_shape = (reduce_size, rhs_size)
-    lhs = _canonical_matrix_operand(
-        inputs[0],
-        input_nodes[0].axes,
-        batch,
-        lhs_free,
-        reduce,
-        lhs_shape,
-        sizes,
-        use_batched=use_batched,
-        source_dtype=input_nodes[0].dtype,
-        target_dtype=node.dtype,
+    use_batched = plan.use_batched
+    lhs = _render_operand_view(
+        inputs[0], plan.lhs, use_batched=use_batched, target_dtype=node.dtype
     )
-    rhs = _canonical_matrix_operand(
-        inputs[1],
-        input_nodes[1].axes,
-        batch,
-        reduce,
-        rhs_free,
-        rhs_shape,
-        sizes,
-        use_batched=use_batched,
-        source_dtype=input_nodes[1].dtype,
-        target_dtype=node.dtype,
+    rhs = _render_operand_view(
+        inputs[1], plan.rhs, use_batched=use_batched, target_dtype=node.dtype
     )
     product = f"at::bmm({lhs}, {rhs})" if use_batched else f"at::mm({lhs}, {rhs})"
 
-    canonical_axes = (*batch, *lhs_free, *rhs_free)
-    canonical_shape = tuple(sizes[axis] for axis in canonical_axes)
+    canonical_axes = plan.canonical_axes
+    canonical_shape = plan.canonical_shape
+    matrix_shape = plan.matrix_shape
     if (
         destination is not None
         and node.op == "contract"
         and canonical_axes == node.axes
     ):
         dest_var, dest_mode = destination
-        matrix_shape = (
-            (batch_size, lhs_size, rhs_size) if use_batched else (lhs_size, rhs_size)
-        )
         m_dims = _dims_literal(matrix_shape)
         c_dims = _dims_literal(canonical_shape)
         if dest_mode == "accumulate":
@@ -205,9 +158,6 @@ def _emit_contraction(
             )
         raise ValueError(f"unknown contraction destination mode {dest_mode!r}")
     if node.op == "contract_accumulate":
-        matrix_shape = (
-            (batch_size, lhs_size, rhs_size) if use_batched else (lhs_size, rhs_size)
-        )
         operation = "baddbmm" if use_batched else "addmm"
         if reused_accumulator:
             acc_expr = inputs[2]
@@ -228,11 +178,8 @@ def _emit_contraction(
             )
             product = f"at::{operation}({accumulator}, {lhs}, {rhs})"
     result = f"({product}).reshape({_dims_literal(canonical_shape)})"
-    if canonical_axes != node.axes:
-        if set(canonical_axes) != set(node.axes):
-            raise ValueError("contraction result axes do not match its partition")
-        permutation = tuple(canonical_axes.index(axis) for axis in node.axes)
-        result = f"({result}).permute({_dims_literal(permutation)})"
+    if plan.output_permutation is not None:
+        result = f"({result}).permute({_dims_literal(plan.output_permutation)})"
     return result
 
 

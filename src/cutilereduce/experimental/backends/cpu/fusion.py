@@ -8,15 +8,27 @@ last-use buffers may be recycled. Formal arguments are always borrowed.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
 import math
 
 from cutilereduce.experimental.ir.core import ContractionAxes, TensorRegion
 from cutilereduce.experimental.ir.passes import (
     discover_indexed_gather,
     discover_indexed_update,
-    specialize_full_domain,
 )
+from cutilereduce.experimental.ir.region_plan import (
+    CONSTANT_OPS as _CONSTANT,
+    FusionGroup as FusionGroup,
+    INT_DTYPES as _INT_DTYPES,
+    RegionPlan,
+    RegionPlanConfig,
+    RegionStep,
+    RowPipeline as RowPipeline,
+    SCALAR_BINARY_OPS as _BINARY,
+    SELECT_OPS as _SELECT,
+    plan_region,
+)
+
+EmissionStep = RegionStep
 
 
 HEADERS = """#ifndef CUTILEREDUCE_CPU_FUSION_HEADERS
@@ -35,14 +47,15 @@ HEADERS = """#ifndef CUTILEREDUCE_CPU_FUSION_HEADERS
 #endif
 """
 
-_UNARY = {"neg", "exp", "exp2", "log", "log2", "log1p", "expm1", "sqrt",
-          "rsqrt", "abs", "sin", "cos", "tanh", "sigmoid", "stop_gradient"}
-_BINARY = {"add", "subtract", "multiply", "divide", "minimum", "maximum"}
-_CONSTANT = {"constant", "full", "zero", "domain_valid"}
-_SELECT = {"where", "mask_identity"}
-_INT_DTYPES = frozenset({"int32", "int64"})
-_INT_OPS = frozenset({"axis_index", "constant", "full", "zero", "add", "subtract", "neg"})
-_CHEAP_INLINE_OPS = _CONSTANT | {"axis_index", "add", "subtract", "multiply", "neg", "abs", "minimum", "maximum"} | _SELECT
+CPU_REGION_PLAN_CONFIG = RegionPlanConfig(
+    specialize_full_domain=True,
+    supported_dtypes=frozenset({"float32", "float64"}),
+    enable_combined_reductions=True,
+    enable_cross_step_pointwise_merge=True,
+    enable_row_pipelines=True,
+    enable_buffer_reuse=True,
+    max_inline_alu_ops=8,
+)
 
 
 def _leaf_ctype(dtype: str, scalar: str) -> str:
@@ -55,591 +68,23 @@ def _leaf_ctype(dtype: str, scalar: str) -> str:
     return scalar
 
 
-def _scalar_op(node):
-    return (node.op in _UNARY | _BINARY | _CONSTANT | _SELECT | {"axis_index"}
-            or node.op.startswith("compare_") or node.op in {"logical_and", "logical_or", "logical_not"})
-
-
-def _cheap_op(node):
-    return (node.op in _CHEAP_INLINE_OPS
-            or node.op.startswith("compare_") or node.op in {"logical_and", "logical_or", "logical_not"})
-
-
-@dataclass(frozen=True)
-class FusionGroup:
-    root: int
-    leaves: tuple[int, ...]
-    inside: tuple[int, ...]
-    axes: tuple[str, ...]
-    reduce_axes: tuple[str, ...] = ()
-    reduction: str | None = None
-    dot: bool = False
-    extra_roots: tuple[int, ...] = ()
-
-    @property
-    def roots(self) -> tuple[int, ...]:
-        return (self.root, *self.extra_roots)
-
-
-@dataclass(frozen=True)
-class EmissionStep:
-    root: int
-    kind: str
-    inputs: tuple[int, ...]
-    outputs: tuple[int, ...]
-    inside: tuple[int, ...] = ()
-    reused_from: int | None = None
-    reused_map: tuple[tuple[int, int], ...] = ()
-
-
-@dataclass(frozen=True)
-class RowPipeline:
-    root: int
-    outer_axes: tuple[str, ...]
-    substeps: tuple[EmissionStep, ...]
-    ephemeral_outputs: frozenset[int]
-    inputs: tuple[int, ...]
-    outputs: tuple[int, ...]
-
-
 class RegionFusion:
-    def __init__(self, region: TensorRegion):
-        region = specialize_full_domain(region)
-        self.region = region
-        self.results = {i for _, i in region.results}
-        self.arguments = {i for _, i in region.arguments}
-        self.users = Counter(i for n in region.nodes for i in n.inputs)
-        self.groups: dict[int, FusionGroup] = {}
-        self.pipelines: dict[int, RowPipeline] = {}
-
-        def _fusable_non_scalar(n):
-            if n.dtype not in {"float32", "float64"}:
-                return False
-            if n.op in {"reduce_sum", "reduce_max"}:
-                reduce_axes = tuple(n.attribute("over"))
-                source = region.nodes[n.inputs[0]]
-                return bool(reduce_axes) and source.axes[-len(reduce_axes):] == reduce_axes
-            if n.op == "contract":
-                partition = dict(n.attributes).get("contraction_axes")
-                return (
-                    isinstance(partition, ContractionAxes)
-                    and not partition.lhs_free
-                    and not partition.rhs_free
-                    and dict(n.attributes).get("precision") is None
-                    and bool(partition.reduce)
-                )
-            return False
-
-        boundaries = set(self.arguments) | set(self.results)
-        for n in region.nodes:
-            if not _scalar_op(n):
-                boundaries.add(n.id)
-                if not _fusable_non_scalar(n):
-                    # Operands of non-fused ops (e.g. GEMM / contract_accumulate /
-                    # scans) must be materialized, so they are fusion roots.
-                    boundaries.update(n.inputs)
-            elif n.dtype not in {"float32", "float64", "bool"} and not (
-                n.dtype in _INT_DTYPES and n.op in _INT_OPS
-            ):
-                boundaries.add(n.id)
-
-        def _is_cheap_inline(node_id: int) -> bool:
-            visited: set[int] = set()
-            alu_ops = 0
-            stack = [node_id]
-            while stack:
-                cur = stack.pop()
-                if cur in visited or cur in boundaries:
-                    continue
-                cn = region.nodes[cur]
-                if not _cheap_op(cn):
-                    return False
-                visited.add(cur)
-                if cn.op not in _CONSTANT and cn.op != "axis_index":
-                    alu_ops += 1
-                    if alu_ops > 8:
-                        return False
-                stack.extend(cn.inputs)
-            return True
-
-        for n in region.nodes:
-            if (
-                n.id not in boundaries
-                and self.users[n.id] > 1
-                and n.dtype != "bool"
-                and not _is_cheap_inline(n.id)
-            ):
-                boundaries.add(n.id)
-
-        def _mark_fallback_inputs(n):
-            for inp in n.inputs:
-                in_node = region.nodes[inp]
-                if in_node.op not in _CONSTANT and in_node.dtype in {"float32", "float64"}:
-                    boundaries.add(inp)
-
-        for node in reversed(region.nodes):
-            if node.id not in boundaries or node.id in self.arguments:
-                continue
-            if node.dtype not in {"float32", "float64"}:
-                _mark_fallback_inputs(node)
-                continue
-            reduction = None
-            reduce_axes = ()
-            axes = node.axes
-            dot = False
-            starts = (node.id,)
-            if node.op in {"reduce_sum", "reduce_max"}:
-                reduction = "sum" if node.op == "reduce_sum" else "max"
-                source = region.nodes[node.inputs[0]]
-                reduce_axes = tuple(node.attribute("over"))
-                axes = source.axes
-                if not reduce_axes or axes[-len(reduce_axes):] != reduce_axes:
-                    _mark_fallback_inputs(node)
-                    continue
-                starts = node.inputs
-            elif node.op in {"contract", "contract_accumulate"}:
-                partition = dict(node.attributes).get("contraction_axes")
-                if (node.op != "contract" or not isinstance(partition, ContractionAxes)
-                        or partition.lhs_free or partition.rhs_free
-                        or dict(node.attributes).get("precision") is not None):
-                    _mark_fallback_inputs(node)
-                    continue
-                dot = True
-                reduction = "sum"
-                reduce_axes = partition.reduce
-                if not reduce_axes:
-                    _mark_fallback_inputs(node)
-                    continue
-                axes = (*node.axes, *reduce_axes)
-                starts = node.inputs
-            elif not _scalar_op(node) or node.op in _CONSTANT:
-                _mark_fallback_inputs(node)
-                continue
-            inside = set()
-            leaves = set()
-            valid = True
-
-            def visit(i, root=False):
-                nonlocal valid
-                if i in inside or i in leaves:
-                    return
-                value = region.nodes[i]
-                if not root and i in boundaries:
-                    leaves.add(i)
-                    if value.dtype not in {node.dtype, "bool", "int32", "int64"}:
-                        valid = False
-                    return
-                if not _scalar_op(value) or value.dtype not in {node.dtype, "bool", "int32", "int64"}:
-                    valid = False
-                    return
-                if value.dtype in _INT_DTYPES and value.op not in _INT_OPS:
-                    valid = False
-                    return
-                if not set(value.axes) <= set(axes):
-                    valid = False
-                    return
-                inside.add(i)
-                for operand in value.inputs:
-                    visit(operand)
-
-            for i in starts:
-                visit(i, root=i == node.id)
-            if valid and leaves:
-                # A flattened reduction can SIMD-load an operand if it carries
-                # all reduced axes or none. Other broadcasts use ATen fallback.
-                if any(set(region.nodes[i].axes) & set(reduce_axes) not in (set(), set(reduce_axes)) for i in leaves):
-                    _mark_fallback_inputs(node)
-                    continue
-                self.groups[node.id] = FusionGroup(node.id, tuple(sorted(leaves)), tuple(sorted(inside)),
-                                                    axes, reduce_axes, reduction, dot)
-            else:
-                _mark_fallback_inputs(node)
-        # A materialized pointwise value can produce its row sum in the same
-        # pass. This retains the value for GEMM without reading it again to sum.
-        self.combined_reductions = {}
-        for node in region.nodes:
-            if node.op != "reduce_sum" or node.id not in self.groups:
-                continue
-            source = region.nodes[node.inputs[0]]
-            group = self.groups.get(source.id)
-            if (group is not None and group.reduction is None and source.axes
-                    and tuple(node.attribute("over")) == source.axes[-1:]
-                    and source.id not in self.combined_reductions):
-                self.combined_reductions[source.id] = node.id
-        self.required = set()
-
-        def require(i):
-            if i in self.required:
-                return
-            self.required.add(i)
-            for operand in (self.groups[i].leaves if i in self.groups else region.nodes[i].inputs):
-                require(operand)
-        for i in self.results:
-            require(i)
-        self.last_use = {}
-        for node in region.nodes:
-            if node.id in self.required:
-                for operand in (self.groups[node.id].leaves if node.id in self.groups else node.inputs):
-                    self.last_use[operand] = node.id
-        for i in self.results:
-            self.last_use[i] = len(region.nodes)
-        # Fallback casts/detaches can alias their input storage. Protect the
-        # complete alias chain even if a later SSA name outlives its producer.
-        self.protected = set(self.arguments) | self.results
-        for node in region.nodes:
-            if (node.id in self.required and node.id not in self.groups
-                    and (node.op in {"cast", "stop_gradient"} or node.op.startswith("associative_"))):
-                pending = [node.id]
-                while pending:
-                    i = pending.pop()
-                    self.protected.add(i)
-                    if region.nodes[i].op in {"cast", "stop_gradient"} or region.nodes[i].op.startswith("associative_"):
-                        pending.extend(region.nodes[i].inputs)
-
-        # This shape-independent storage plan is shared by code emission and
-        # analytical costing. C++ Tensor locals retain their storage to region
-        # return; a last-use buffer may be recycled but is not implicitly freed.
-        raw = []
-        emitted = set(self.arguments)
-        for node in region.nodes:
-            if node.id not in self.required or node.id in emitted:
-                continue
-            group = self.groups.get(node.id)
-            outputs = (node.id,)
-            if node.id in self.combined_reductions:
-                outputs += (self.combined_reductions[node.id],)
-            if group is not None:
-                kind = "reduction" if group.reduction else "pointwise"
-                inputs, emitted_inside = group.leaves, group.inside
-            else:
-                inputs, emitted_inside = node.inputs, ()
-                kind = "gemm" if node.op in {"contract", "contract_accumulate"} else "aten"
-                if node.op in _CONSTANT:
-                    kind = "factory"
-                if node.op == "stop_gradient" or (node.op == "cast" and region.nodes[node.inputs[0]].dtype == node.dtype):
-                    kind = "alias"
-            raw.append(EmissionStep(node.id, kind, inputs, outputs, emitted_inside))
-            emitted.update(outputs)
-        # Merge same-axes pure pointwise steps (including across independent intervening
-        # steps such as unrelated GEMMs) into multi-output kernels, pruning outputs
-        # whose only consumers were inside the merged group.
-        merged_raw: list[EmissionStep] = []
-        for raw_idx, step in enumerate(raw):
-            if (
-                step.kind == "pointwise"
-                and step.root not in self.combined_reductions
-            ):
-                g_step = self.groups[step.root]
-                step_dtype = region.nodes[step.root].dtype
-                merge_idx: int | None = None
-                merge_before: list[EmissionStep] = []
-                merge_after: list[EmissionStep] = []
-                for idx in range(len(merged_raw) - 1, -1, -1):
-                    cand = merged_raw[idx]
-                    if (
-                        cand.kind == "pointwise"
-                        and cand.root not in self.combined_reductions
-                        and self.groups[cand.root].axes == g_step.axes
-                        and region.nodes[cand.root].dtype == step_dtype
-                    ):
-                        cand_outs = set(cand.outputs)
-                        intervening = merged_raw[idx + 1 :]
-                        # Partition intervening steps into those independent of cand
-                        # (can execute before merged) and those transitively dependent
-                        # on cand (must execute after merged).
-                        dep_outs = set(cand_outs)
-                        before: list[EmissionStep] = []
-                        after: list[EmissionStep] = []
-                        for mid in intervening:
-                            if set(mid.inputs) & dep_outs:
-                                after.append(mid)
-                                dep_outs.update(mid.outputs)
-                            else:
-                                before.append(mid)
-                        after_outs = {out for m in after for out in m.outputs}
-                        if not (set(step.inputs) & after_outs):
-                            merge_idx = idx
-                            merge_before = before
-                            merge_after = after
-                            break
-                if merge_idx is not None:
-                    prev = merged_raw[merge_idx]
-                    g_prev = self.groups[prev.root]
-                    needed_after = self.results | {
-                        inp
-                        for later in raw[raw_idx + 1 :]
-                        for inp in later.inputs
-                    } | {
-                        inp
-                        for later in merge_after
-                        for inp in later.inputs
-                    }
-                    all_roots = (*g_prev.roots, *g_step.roots)
-                    kept_roots = tuple(r for r in all_roots if r in needed_after)
-                    if not kept_roots:
-                        kept_roots = (g_step.root,)
-                    new_inside = tuple(sorted(set(g_prev.inside) | set(g_step.inside)))
-                    new_leaves = tuple(
-                        sorted(
-                            (set(g_prev.leaves) | set(g_step.leaves))
-                            - set(new_inside)
-                            - set(prev.outputs)
-                            - set(step.outputs)
-                        )
-                    )
-                    new_root = kept_roots[0]
-                    del self.groups[prev.root]
-                    if step.root != prev.root:
-                        del self.groups[step.root]
-                    self.groups[new_root] = FusionGroup(
-                        new_root,
-                        new_leaves,
-                        new_inside,
-                        g_step.axes,
-                        extra_roots=kept_roots[1:],
-                    )
-                    merged_step = EmissionStep(
-                        new_root, "pointwise", new_leaves, kept_roots, new_inside
-                    )
-                    merged_raw[merge_idx:] = [*merge_before, merged_step, *merge_after]
-                    continue
-            merged_raw.append(step)
-        raw = self._build_row_pipelines(merged_raw)
-        self.last_use = {i: len(region.nodes) for i in self.results}
-        for step in raw:
-            for i in step.inputs:
-                if i not in self.results:
-                    self.last_use[i] = step.root
-        owned: set[int] = set()
-        contiguous: set[int] = set()
-        steps = []
-        for step in raw:
-            node = region.nodes[step.root]
-            reused_pairs: list[tuple[int, int]] = []
-            used_inputs: set[int] = set()
-            if step.kind == "pointwise":
-                for out_id in step.outputs:
-                    out_axes = region.nodes[out_id].axes
-                    out_dtype = region.nodes[out_id].dtype
-                    cand_in = next(
-                        (
-                            i
-                            for i in step.inputs
-                            if i not in used_inputs
-                            and i in owned
-                            and i in contiguous
-                            and i not in self.protected
-                            and self.last_use.get(i) == step.root
-                            and region.nodes[i].axes == out_axes
-                            and region.nodes[i].dtype == out_dtype
-                        ),
-                        None,
-                    )
-                    if cand_in is not None:
-                        reused_pairs.append((out_id, cand_in))
-                        used_inputs.add(cand_in)
-            elif step.kind == "pipeline":
-                pipeline = self.pipelines[step.root]
-                # Map each materialized output to the substep index that produces it,
-                # and only recycle an external input if no later substep reads it.
-                last_substep_read: dict[int, int] = {}
-                out_substep: dict[int, int] = {}
-                for sub_idx, sub in enumerate(pipeline.substeps):
-                    for inp in sub.inputs:
-                        last_substep_read[inp] = sub_idx
-                    for oid in sub.outputs:
-                        out_substep[oid] = sub_idx
-                for out_id in step.outputs:
-                    out_axes = region.nodes[out_id].axes
-                    out_dtype = region.nodes[out_id].dtype
-                    prod_idx = out_substep[out_id]
-                    cand_in = next(
-                        (
-                            i
-                            for i in step.inputs
-                            if i not in used_inputs
-                            and i in owned
-                            and i in contiguous
-                            and i not in self.protected
-                            and self.last_use.get(i) == step.root
-                            and last_substep_read.get(i, -1) <= prod_idx
-                            and region.nodes[i].axes == out_axes
-                            and region.nodes[i].dtype == out_dtype
-                        ),
-                        None,
-                    )
-                    if cand_in is not None:
-                        reused_pairs.append((out_id, cand_in))
-                        used_inputs.add(cand_in)
-            elif step.kind == "gemm" and node.op == "contract_accumulate":
-                partition = node.attribute("contraction_axes")
-                canonical_axes = (*partition.batch, *partition.lhs_free, *partition.rhs_free)
-                acc_id = node.inputs[2]
-                if (
-                    acc_id in owned
-                    and acc_id in contiguous
-                    and acc_id not in self.protected
-                    and self.last_use.get(acc_id) == step.root
-                    and region.nodes[acc_id].axes == canonical_axes
-                    and region.nodes[acc_id].dtype == node.dtype
-                ):
-                    reused_pairs.append((step.root, acc_id))
-                    used_inputs.add(acc_id)
-            for _, cand_in in reused_pairs:
-                owned.discard(cand_in)
-            if step.kind != "alias" and not node.op.startswith("associative_"):
-                owned.update(step.outputs)
-            if step.kind in {"pointwise", "reduction", "pipeline", "factory"}:
-                contiguous.update(step.outputs)
-            elif step.kind == "gemm":
-                partition = node.attribute("contraction_axes")
-                if (*partition.batch, *partition.lhs_free, *partition.rhs_free) == node.axes:
-                    contiguous.add(node.id)
-            primary_reuse = reused_pairs[0][1] if reused_pairs else None
-            steps.append(
-                EmissionStep(
-                    step.root,
-                    step.kind,
-                    step.inputs,
-                    step.outputs,
-                    step.inside,
-                    primary_reuse,
-                    tuple(reused_pairs),
-                )
-            )
-        self.steps = tuple(steps)
-        self.reused_buffers = {step.root: step.reused_from for step in steps}
-        self.reused_output_maps = {step.root: dict(step.reused_map) for step in steps}
-        self.step_outputs = {step.root: step.outputs for step in steps}
-
-    def _step_reduced_outer(self, step: EmissionStep) -> tuple[str, ...] | None:
-        if step.kind == "reduction":
-            g = self.groups[step.root]
-            return g.axes[: -len(g.reduce_axes)]
-        if step.root in self.combined_reductions:
-            g = self.groups[step.root]
-            return g.axes[:-1]
-        return None
-
-    def _compatible_pipeline_substep(
-        self,
-        step: EmissionStep,
-        outer_axes: tuple[str, ...],
-        dtype: str,
-        produced_axes: dict[int, tuple[str, ...]],
-    ) -> bool:
-        if not outer_axes or step.kind not in {"reduction", "pointwise"}:
-            return False
-        g = self.groups[step.root]
-        if self.region.nodes[step.root].dtype != dtype:
-            return False
-        if len(g.axes) < len(outer_axes) or g.axes[: len(outer_axes)] != outer_axes:
-            return False
-        step_inner = g.axes[len(outer_axes) :]
-        if step.kind == "reduction" and g.reduce_axes != step_inner:
-            return False
-        if step.root in self.combined_reductions and len(step_inner) != 1:
-            return False
-        for i in g.leaves:
-            l_axes = self.region.nodes[i].axes
-            if set(l_axes) & set(step_inner) not in (set(), set(step_inner)):
-                return False
-            if i in produced_axes and produced_axes[i] not in {outer_axes, g.axes}:
-                return False
-        return True
-
-    def _build_row_pipelines(self, steps: list[EmissionStep]) -> list[EmissionStep]:
-        result: list[EmissionStep] = []
-        idx = 0
-        n = len(steps)
-        while idx < n:
-            step = steps[idx]
-            cand_outer = self._step_reduced_outer(step)
-            if (
-                cand_outer is None
-                and step.kind == "pointwise"
-                and idx + 1 < n
-            ):
-                g0 = self.groups[step.root]
-                next_outer = self._step_reduced_outer(steps[idx + 1])
-                if next_outer is not None and g0.axes == next_outer:
-                    cand_outer = next_outer
-            if cand_outer:
-                dtype = self.region.nodes[step.root].dtype
-                produced_axes: dict[int, tuple[str, ...]] = {}
-                end = idx
-                while end < n and self._compatible_pipeline_substep(
-                    steps[end], cand_outer, dtype, produced_axes
-                ):
-                    for oid in steps[end].outputs:
-                        produced_axes[oid] = self.region.nodes[oid].axes
-                    end += 1
-                run = tuple(steps[idx:end])
-                if len(run) >= 2 and any(
-                    self._step_reduced_outer(s) is not None for s in run
-                ):
-                    seen_outputs: set[int] = set()
-                    seen_tiles: set[int] = set()
-                    connected = False
-                    for s in run:
-                        s_in = set(s.inputs)
-                        if s_in & seen_outputs or s_in & seen_tiles:
-                            connected = True
-                            break
-                        seen_outputs.update(s.outputs)
-                        for inp in s.inputs:
-                            if len(self.region.nodes[inp].axes) > len(cand_outer):
-                                seen_tiles.add(inp)
-                    if connected:
-                        other_needed = self.results | {
-                            inp
-                            for k, other in enumerate(steps)
-                            if not (idx <= k < end)
-                            for inp in other.inputs
-                        }
-                        all_outputs = [oid for s in run for oid in s.outputs]
-                        ephemeral = frozenset(
-                            oid
-                            for oid in all_outputs
-                            if oid not in other_needed
-                            and self.region.nodes[oid].axes == cand_outer
-                        )
-                        mat_outputs = tuple(
-                            oid for oid in all_outputs if oid not in ephemeral
-                        )
-                        if mat_outputs:
-                            ext_inputs = tuple(
-                                sorted(
-                                    {inp for s in run for inp in s.inputs}
-                                    - set(all_outputs)
-                                )
-                            )
-                            inside_union = tuple(
-                                sorted({nid for s in run for nid in s.inside})
-                            )
-                            pipe_root = mat_outputs[0]
-                            self.pipelines[pipe_root] = RowPipeline(
-                                pipe_root,
-                                cand_outer,
-                                run,
-                                ephemeral,
-                                ext_inputs,
-                                mat_outputs,
-                            )
-                            result.append(
-                                EmissionStep(
-                                    pipe_root,
-                                    "pipeline",
-                                    ext_inputs,
-                                    mat_outputs,
-                                    inside_union,
-                                )
-                            )
-                            idx = end
-                            continue
-            result.append(step)
-            idx += 1
-        return result
+    def __init__(self, region: TensorRegion, *, plan: RegionPlan | None = None):
+        self.plan = plan or plan_region(region, config=CPU_REGION_PLAN_CONFIG)
+        self.region = self.plan.region
+        self.results = {i for _, i in self.region.results}
+        self.arguments = {i for _, i in self.region.arguments}
+        self.users = Counter(i for n in self.region.nodes for i in n.inputs)
+        self.groups = self.plan.groups
+        self.pipelines = self.plan.pipelines
+        self.combined_reductions = self.plan.combined_reductions
+        self.required = set(self.plan.required)
+        self.last_use = self.plan.last_use
+        self.protected = set(self.plan.protected)
+        self.steps = self.plan.steps
+        self.reused_buffers = self.plan.reused_buffers
+        self.reused_output_maps = self.plan.reused_output_maps
+        self.step_outputs = self.plan.step_outputs
 
     def _is_contiguous_node(self, node_id: int) -> bool:
         """True if this internal node is statically guaranteed row-major contiguous."""

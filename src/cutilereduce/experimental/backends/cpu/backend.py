@@ -9,7 +9,11 @@ from cutilereduce.experimental.planning.primitives import (
     build_standard_primitive_plan,
 )
 from cutilereduce.experimental.planning.scheduled import CommitMode, schedule_backward_program
-from cutilereduce.experimental.planning.ssa import SpecializedSchedule, lower_backward_stage
+from cutilereduce.experimental.planning.ssa import (
+    SpecializedSchedule,
+    lower_backward_stage,
+    lower_forward_stage,
+)
 from cutilereduce.experimental.planning.templates import build_schedule_space
 from ._loops import CpuLoop, CpuScheduledPlan
 from .realization import CpuRegionRealizations
@@ -122,6 +126,19 @@ class CpuBackend:
         forward_tiles[fold_axis] = fold_loop.iteration.grain
         partitions = partition_loop.iteration.count if partition_loop is not None else 1
 
+        forward_tiled_stage = None
+        if (
+            plan.name in {"online", "full"}
+            and partitions == 1
+            and len(program.program.spec.fold_axes) == 1
+        ):
+            forward_tiled_stage = lower_forward_stage(
+                program.program,
+                sizes,
+                tiles=forward_tiles,
+                full_fold=(plan.name == "full"),
+            )
+
         primitive_plan = build_standard_primitive_plan(
             program.program,
             sizes,
@@ -131,6 +148,7 @@ class CpuBackend:
             fuse_epilogue=False,
             backward=candidate.backward,
             backward_program=cost_gradient,
+            forward_tiled_stage=forward_tiled_stage,
             convention="IR-derived bound execution; CPU physical region refinements",
         )
         implementation = SpecializedSchedule(

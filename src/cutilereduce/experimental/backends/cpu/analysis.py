@@ -27,8 +27,8 @@ def analyze_cpu_region(region: TensorRegion, extents=None, *, implementation=Non
     implementation = implementation or realize_cpu_region(region)
     if implementation.region is not region:
         raise ValueError("CPU realization belongs to another region")
-    fusion = implementation.fusion
-    active_region = fusion.region
+    plan = implementation.fusion.plan
+    active_region = plan.region
     facts = analyze_region_facts(active_region)
     logical = facts.cost.subs(sizes)
     contraction_facts = {c.node_id: c for c in facts.contractions}
@@ -55,21 +55,21 @@ def analyze_cpu_region(region: TensorRegion, extents=None, *, implementation=Non
         if group.reduction:
             w += OperationCost(reduction_ops=elements(g_node.axes, sizes) *
                                sym.SaturateSub(elements(group.reduce_axes, sizes), 1))
-        if step_root in fusion.combined_reductions:
-            reduction = nodes[fusion.combined_reductions[step_root]]
+        if step_root in plan.combined_reductions:
+            reduction = nodes[plan.combined_reductions[step_root]]
             w += OperationCost(reduction_ops=elements(reduction.axes, sizes) *
                                sym.SaturateSub(elements(reduction.attribute("over"), sizes), 1))
         return w, g_count
 
-    for step in fusion.steps:
+    for step in plan.steps:
         node = nodes[step.root]
-        group = fusion.groups.get(step.root)
-        pipeline = fusion.pipelines.get(step.root)
+        group = plan.groups.get(step.root)
+        pipeline = plan.pipelines.get(step.root)
         work = OperationCost()
         if pipeline is not None:
             count = 0
             for sub in pipeline.substeps:
-                sub_w, sub_c = _group_work(fusion.groups[sub.root], sub.root, sub.inside)
+                sub_w, sub_c = _group_work(plan.groups[sub.root], sub.root, sub.inside)
                 work += sub_w
                 count += sub_c
         elif group is not None:

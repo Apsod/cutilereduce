@@ -19,8 +19,10 @@ from cutilereduce.experimental.planning.templates import (
     MapFoldRegion,
 )
 from cutilereduce.experimental.ir.passes import (
-    AxisAffineIndex,
-    discover_tile_mask,
+    CompoundIntervalGuard,
+    IntervalEndpoint,
+    IntervalGuard,
+    build_tile_mask_guard,
     program_to_region,
 )
 from cutilereduce.experimental.planning.scheduled import (
@@ -62,51 +64,48 @@ def _emit_region(
     return _emit_region_raw(name, region, sizes, **kwargs)
 
 
+_CPP_GUARD_OPS = {"lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}
+
+
 def _cpu_tile_mask_guard(
     region: TensorRegion,
     axis_bounds: dict[str, tuple[str, str]],
     sizes: dict[str, int],
 ) -> str | None:
     """Return a C++ boolean expression that is false when a tile is 100% masked out."""
-    comparison = discover_tile_mask(region)
-    if comparison is None:
+    guard = build_tile_mask_guard(region)
+    if guard is None:
         return None
 
-    def interval(value: AxisAffineIndex) -> tuple[str, str] | None:
-        if value.axis is None:
-            lit = str(int(value.offset))
-            return lit, lit
-        bounds = axis_bounds.get(value.axis)
+    def render_endpoint(endpoint: IntervalEndpoint) -> str | None:
+        if endpoint.axis is None:
+            return str(int(endpoint.offset))
+        bounds = axis_bounds.get(endpoint.axis)
         if bounds is None:
-            if value.axis not in sizes:
+            if endpoint.axis not in sizes:
                 return None
-            low, high = "int64_t(0)", str(sizes[value.axis] - 1)
+            bound = str(sizes[endpoint.axis] - 1) if endpoint.is_upper else "int64_t(0)"
         else:
-            low, high = bounds
-        if value.offset:
-            off = int(value.offset)
-            low = f"(({low}) + ({off}))"
-            high = f"(({high}) + ({off}))"
-        return low, high
+            bound = bounds[1] if endpoint.is_upper else bounds[0]
+        if endpoint.offset:
+            return f"(({bound}) + ({int(endpoint.offset)}))"
+        return bound
 
-    left = interval(comparison.left)
-    right = interval(comparison.right)
-    if left is None or right is None:
+    def render_atomic(atom: IntervalGuard) -> str | None:
+        left = render_endpoint(atom.left)
+        right = render_endpoint(atom.right)
+        if left is None or right is None:
+            return None
+        return f"(({left}) {_CPP_GUARD_OPS[atom.op]} ({right}))"
+
+    if isinstance(guard, IntervalGuard):
+        return render_atomic(guard)
+    assert isinstance(guard, CompoundIntervalGuard)
+    rendered = [render_atomic(term) for term in guard.terms]
+    if any(item is None for item in rendered):
         return None
-    left_low, left_high = left
-    right_low, right_high = right
-    op = comparison.operation
-    if op in {"less", "lt"}:
-        return f"(({left_low}) < ({right_high}))"
-    if op in {"less_equal", "le"}:
-        return f"(({left_low}) <= ({right_high}))"
-    if op in {"greater", "gt"}:
-        return f"(({left_high}) > ({right_low}))"
-    if op in {"greater_equal", "ge"}:
-        return f"(({left_high}) >= ({right_low}))"
-    if op in {"equal", "eq"}:
-        return f"((({left_low}) <= ({right_high})) && (({right_low}) <= ({left_high})))"
-    return None
+    joiner = " && " if guard.op == "and" else " || "
+    return "(" + joiner.join(item for item in rendered if item is not None) + ")"
 
 
 def _scheduled_local_sizes(
@@ -1123,8 +1122,8 @@ def _emit_scheduled_forward(
     owner_shapes = tuple(itertools.product(*extent_choices)) if owner_axes else ((),)
 
     has_tile_mask = (
-        discover_tile_mask(problem.map_fold) is not None
-        or discover_tile_mask(problem.map_fold_combine) is not None
+        build_tile_mask_guard(problem.map_fold) is not None
+        or build_tile_mask_guard(problem.map_fold_combine) is not None
     )
     usage = _analyze_forward_schedule_usage(scheduled, has_tile_mask=has_tile_mask)
     fold_axis = problem.spec.fold_axes[0]

@@ -7,8 +7,10 @@ from typing import Any
 from cutilereduce.experimental.ir.core import TensorRegion
 from cutilereduce.experimental.compiler.operator import FoldProgram
 from cutilereduce.experimental.ir.passes import (
-    AxisAffineIndex,
-    discover_tile_mask,
+    CompoundIntervalGuard,
+    IntervalEndpoint,
+    IntervalGuard,
+    build_tile_mask_guard,
     realize_contraction_precision,
 )
 from cutilereduce.experimental.planning.ssa import (
@@ -75,53 +77,51 @@ def _physical_valid_lines(
     return lines
 
 
+_CT_GUARD_OPS = {"lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}
+
+
 def _tile_mask_guard(
     region: TensorRegion,
     partitions: dict[str, Any],
     tile_coordinates: dict[str, str],
 ) -> str | None:
     """Return a scalar may-contain-valid-factors guard for simple index masks."""
-    comparison = discover_tile_mask(region)
-    if comparison is None:
+    guard = build_tile_mask_guard(region)
+    if guard is None:
         return None
 
-    def interval(value: AxisAffineIndex) -> tuple[str, str] | None:
-        if value.axis is None:
-            literal = _literal(value.offset)
-            return literal, literal
-        axis = value.axis
-        partition = partitions.get(axis)
+    def render_endpoint(endpoint: IntervalEndpoint) -> str | None:
+        if endpoint.axis is None:
+            return _literal(endpoint.offset)
+        partition = partitions.get(endpoint.axis)
         if partition is None:
             return None
-        coordinate = tile_coordinates.get(axis, "0")
+        coordinate = tile_coordinates.get(endpoint.axis, "0")
         lower = f"({coordinate} * {partition.tile})"
-        upper = f"ct.minimum({lower} + {partition.tile - 1}, {partition.extent - 1})"
-        if value.offset:
-            offset = _literal(value.offset)
-            lower = f"({lower} + {offset})"
-            upper = f"({upper} + {offset})"
-        return lower, upper
+        bound = (
+            f"ct.minimum({lower} + {partition.tile - 1}, {partition.extent - 1})"
+            if endpoint.is_upper
+            else lower
+        )
+        if endpoint.offset:
+            return f"({bound} + {_literal(endpoint.offset)})"
+        return bound
 
-    left = interval(comparison.left)
-    right = interval(comparison.right)
-    if left is None or right is None:
+    def render_atomic(atom: IntervalGuard) -> str | None:
+        left = render_endpoint(atom.left)
+        right = render_endpoint(atom.right)
+        if left is None or right is None:
+            return None
+        return f"{left} {_CT_GUARD_OPS[atom.op]} {right}"
+
+    if isinstance(guard, IntervalGuard):
+        return render_atomic(guard)
+    assert isinstance(guard, CompoundIntervalGuard)
+    rendered = [render_atomic(term) for term in guard.terms]
+    if any(item is None for item in rendered):
         return None
-    left_low, left_high = left
-    right_low, right_high = right
-    op = comparison.operation
-    if op in {"less", "lt"}:
-        return f"{left_low} < {right_high}"
-    if op in {"less_equal", "le"}:
-        return f"{left_low} <= {right_high}"
-    if op in {"greater", "gt"}:
-        return f"{left_high} > {right_low}"
-    if op in {"greater_equal", "ge"}:
-        return f"{left_high} >= {right_low}"
-    if op in {"equal", "eq"}:
-        return f"({left_low} <= {right_high}) & ({right_low} <= {left_high})"
-    if op in {"not_equal", "ne"}:
-        return f"({left_low} != {left_high}) | ({right_low} != {right_high}) | ({left_low} != {right_low})"
-    return None
+    joiner = " & " if guard.op == "and" else " | "
+    return joiner.join(f"({item})" for item in rendered if item is not None)
 
 
 def _initial_state_lines(

@@ -17,8 +17,6 @@ from cutilereduce.experimental.planning.scheduled import (
 )
 from cutilereduce.experimental.planning.ssa import (
     AxisPartition,
-    LoopCarry,
-    ScheduledLoop,
     ScheduledOperation,
     ScheduledValue,
     StageDependency,
@@ -26,6 +24,7 @@ from cutilereduce.experimental.planning.ssa import (
     TiledPlan,
     TiledStage,
     lower_backward_stage,
+    lower_forward_stage,
     SpecializedSchedule,
 )
 
@@ -37,162 +36,7 @@ def _build_tiled_stage(
     tiles: dict[str, int],
 ) -> TiledStage:
     """Build the initial single-owner, serial-fold schedule topology."""
-    if set(sizes) != set(problem.spec.axes):
-        raise ValueError("sizes must define every logical axis exactly once")
-    owner_names = problem.spec.batch_axes
-    fold_names = problem.spec.fold_axes
-    if len(fold_names) != 1:
-        raise NotImplementedError("the first tiled stage supports one fold axis")
-
-    def axis(name: str) -> ScheduledAxis:
-        return ScheduledAxis(
-            name, min(tiles.get(name, sizes[name]), sizes[name]), sizes[name]
-        )
-
-    scheduled = (*owner_names, *fold_names)
-    arguments = tuple(
-        TileBinding(
-            name,
-            spec.axes,
-            spec.dtype,
-            tuple(value for value in scheduled if value in spec.axes),
-        )
-        for name, spec in problem.spec.inputs.items()
-    )
-    next_id = 0
-
-    def value(name: str, signature: TensorSignature) -> ScheduledValue:
-        nonlocal next_id
-        result = ScheduledValue(next_id, name, signature)
-        next_id += 1
-        return result
-
-    parameters = tuple(
-        value(binding.name, TensorSignature(binding.axes, binding.dtype))
-        for binding in arguments
-    )
-    identity_outputs = tuple(
-        value(
-            f"initial.{name}",
-            TensorSignature(
-                problem.execution_identity.nodes[node_id].axes,
-                problem.execution_identity.nodes[node_id].dtype,
-            ),
-        )
-        for name, node_id in problem.execution_identity.results
-    )
-    initialization = (
-        ScheduledOperation(
-            "call_region",
-            (),
-            identity_outputs,
-            (("region", "execution_identity"),),
-        ),
-    )
-    accumulator_arguments = tuple(
-        (name, node_id)
-        for name, node_id in problem.map_fold_combine.arguments
-        if name.startswith("accumulator.")
-    )
-    carry_arguments = tuple(
-        value(
-            f"iter.{name.removeprefix('accumulator.')}",
-            TensorSignature(
-                problem.map_fold_combine.nodes[node_id].axes,
-                problem.map_fold_combine.nodes[node_id].dtype,
-            ),
-        )
-        for name, node_id in accumulator_arguments
-    )
-    next_state = tuple(
-        value(
-            f"next.{name}",
-            TensorSignature(
-                problem.map_fold_combine.nodes[node_id].axes,
-                problem.map_fold_combine.nodes[node_id].dtype,
-            ),
-        )
-        for name, node_id in problem.map_fold_combine.results
-    )
-    final_state = tuple(
-        value(f"final.{name}", item.signature)
-        for name, item in zip(
-            (name for name, _ in problem.execution_identity.results),
-            identity_outputs,
-            strict=True,
-        )
-    )
-    loop = ScheduledLoop(
-        axis(fold_names[0]),
-        tuple(
-            LoopCarry(initial, argument, yielded, result)
-            for initial, argument, yielded, result in zip(
-                identity_outputs,
-                carry_arguments,
-                next_state,
-                final_state,
-                strict=True,
-            )
-        ),
-        (
-            ScheduledOperation(
-                "call_region",
-                (*parameters, *carry_arguments),
-                next_state,
-                (
-                    ("region", "map_fold_combine"),
-                    (
-                        "domain_axes",
-                        (*problem.spec.batch_axes, *problem.spec.fold_axes),
-                    ),
-                ),
-            ),
-        ),
-    )
-    visible = tuple(
-        value(
-            name,
-            TensorSignature(
-                problem.project_output.nodes[node_id].axes,
-                problem.project_output.nodes[node_id].dtype,
-            ),
-        )
-        for name, node_id in problem.project_output.results
-    )
-    epilogue = (
-        ScheduledOperation(
-            "call_region",
-            final_state,
-            visible,
-            (("region", "project_output"),),
-        ),
-    )
-    commits = tuple(
-        ScheduledOperation("store", (item,), (), (("destination", item.name),))
-        for item in visible
-    )
-    return TiledStage(
-        "single_owner_tiled_fold",
-        tuple(axis(name) for name in owner_names),
-        arguments,
-        parameters,
-        initialization,
-        loop,
-        epilogue,
-        commits,
-        tuple(
-            AxisPartition(name, sizes[name], axis(name).tile, axis(name).count)
-            for name in owner_names
-        )
-        + (
-            AxisPartition(
-                fold_names[0],
-                sizes[fold_names[0]],
-                axis(fold_names[0]).tile,
-                1,
-            ),
-        ),
-    )
+    return lower_forward_stage(problem, sizes, tiles=tiles, full_fold=False)
 
 
 def _build_full_tiled_stage(
@@ -202,110 +46,7 @@ def _build_full_tiled_stage(
     tiles: dict[str, int],
 ) -> TiledStage:
     """Build a single-tile loop-free forward stage calling ``map_fold`` directly."""
-    if set(sizes) != set(problem.spec.axes):
-        raise ValueError("sizes must define every logical axis exactly once")
-    owner_names = problem.spec.batch_axes
-    fold_names = problem.spec.fold_axes
-    if len(fold_names) != 1:
-        raise NotImplementedError("the first tiled stage supports one fold axis")
-    fold_axis_name = fold_names[0]
-    if tiles.get(fold_axis_name, sizes[fold_axis_name]) != sizes[fold_axis_name]:
-        raise ValueError(
-            "FoldMode.FULL requires the fold tile to equal the logical fold extent"
-        )
-
-    def axis(name: str) -> ScheduledAxis:
-        return ScheduledAxis(
-            name, min(tiles.get(name, sizes[name]), sizes[name]), sizes[name]
-        )
-
-    scheduled = (*owner_names, fold_axis_name)
-    arguments = tuple(
-        TileBinding(
-            name,
-            spec.axes,
-            spec.dtype,
-            tuple(value for value in scheduled if value in spec.axes),
-        )
-        for name, spec in problem.spec.inputs.items()
-    )
-    next_id = 0
-
-    def value(name: str, signature: TensorSignature) -> ScheduledValue:
-        nonlocal next_id
-        result = ScheduledValue(next_id, name, signature)
-        next_id += 1
-        return result
-
-    parameters = tuple(
-        value(binding.name, TensorSignature(binding.axes, binding.dtype))
-        for binding in arguments
-    )
-    folded_state = tuple(
-        value(
-            f"folded.{name}",
-            TensorSignature(
-                problem.map_fold.nodes[node_id].axes,
-                problem.map_fold.nodes[node_id].dtype,
-            ),
-        )
-        for name, node_id in problem.map_fold.results
-    )
-    initialization = (
-        ScheduledOperation(
-            "call_region",
-            parameters,
-            folded_state,
-            (
-                ("region", "map_fold"),
-                ("domain_axes", (*owner_names, fold_axis_name)),
-            ),
-        ),
-    )
-    visible = tuple(
-        value(
-            name,
-            TensorSignature(
-                problem.project_output.nodes[node_id].axes,
-                problem.project_output.nodes[node_id].dtype,
-            ),
-        )
-        for name, node_id in problem.project_output.results
-    )
-    epilogue = (
-        ScheduledOperation(
-            "call_region",
-            folded_state,
-            visible,
-            (("region", "project_output"),),
-        ),
-    )
-    commits = tuple(
-        ScheduledOperation("store", (item,), (), (("destination", item.name),))
-        for item in visible
-    )
-    return TiledStage(
-        "single_tile_full_fold",
-        tuple(axis(name) for name in owner_names),
-        arguments,
-        parameters,
-        initialization,
-        None,
-        epilogue,
-        commits,
-        tuple(
-            AxisPartition(name, sizes[name], axis(name).tile, axis(name).count)
-            for name in owner_names
-        )
-        + (
-            AxisPartition(
-                fold_axis_name,
-                sizes[fold_axis_name],
-                sizes[fold_axis_name],
-                1,
-            ),
-        ),
-    )
+    return lower_forward_stage(problem, sizes, tiles=tiles, full_fold=True)
 
 
 def _build_partitioned_forward_plan(

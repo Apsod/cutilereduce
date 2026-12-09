@@ -1065,11 +1065,83 @@ def specialize_full_domain(region: TensorRegion) -> TensorRegion:
     return TensorRegion(symbolic.axes, symbolic.nodes, arguments, symbolic.outputs)
 
 
+@dataclass(frozen=True)
+class IntervalEndpoint:
+    """One endpoint (tile lower bound, tile upper bound, or constant) of a tile-mask guard."""
+
+    axis: str | None
+    offset: int = 0
+    is_upper: bool = False
+
+
+@dataclass(frozen=True)
+class IntervalGuard:
+    """Atomic interval comparison that is false when a tile is 100% masked out."""
+
+    op: str
+    left: IntervalEndpoint
+    right: IntervalEndpoint
+
+
+@dataclass(frozen=True)
+class CompoundIntervalGuard:
+    """Logical conjunction or disjunction of atomic interval guards."""
+
+    op: str
+    terms: tuple[IntervalGuard, ...]
+
+
+type TileMaskGuard = IntervalGuard | CompoundIntervalGuard
+
+
+def build_tile_mask_guard(region: TensorRegion) -> TileMaskGuard | None:
+    """Build a target-neutral interval-overlap predicate from ``discover_tile_mask(region)``."""
+    comparison = discover_tile_mask(region)
+    if comparison is None:
+        return None
+    left_low = IntervalEndpoint(comparison.left.axis, int(comparison.left.offset), is_upper=False)
+    left_high = IntervalEndpoint(comparison.left.axis, int(comparison.left.offset), is_upper=True)
+    right_low = IntervalEndpoint(comparison.right.axis, int(comparison.right.offset), is_upper=False)
+    right_high = IntervalEndpoint(comparison.right.axis, int(comparison.right.offset), is_upper=True)
+    op = comparison.operation
+    if op in {"less", "lt"}:
+        return IntervalGuard("lt", left_low, right_high)
+    if op in {"less_equal", "le"}:
+        return IntervalGuard("le", left_low, right_high)
+    if op in {"greater", "gt"}:
+        return IntervalGuard("gt", left_high, right_low)
+    if op in {"greater_equal", "ge"}:
+        return IntervalGuard("ge", left_high, right_low)
+    if op in {"equal", "eq"}:
+        return CompoundIntervalGuard(
+            "and",
+            (
+                IntervalGuard("le", left_low, right_high),
+                IntervalGuard("le", right_low, left_high),
+            ),
+        )
+    if op in {"not_equal", "ne"}:
+        return CompoundIntervalGuard(
+            "or",
+            (
+                IntervalGuard("ne", left_low, left_high),
+                IntervalGuard("ne", right_low, right_high),
+                IntervalGuard("ne", left_low, right_low),
+            ),
+        )
+    return None
+
+
 __all__ = [
     "AxisAffineIndex",
+    "CompoundIntervalGuard",
     "IndexedGather",
     "IndexedUpdate",
+    "IntervalEndpoint",
+    "IntervalGuard",
     "TileMaskComparison",
+    "TileMaskGuard",
+    "build_tile_mask_guard",
     "canonicalize_contractions",
     "discover_contractions",
     "discover_indexed_gather",
