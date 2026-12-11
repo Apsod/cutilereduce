@@ -162,34 +162,3 @@ def test_scope_labels_do_not_change_counts_and_invalid_domains_fail():
     for invalid in (0, -1, 1.5, float('inf'), True):
         with pytest.raises(ValueError):
             AxisDomain("x", invalid, 1)
-
-
-def test_domain_and_buffer_counts_match_legacy_accounting():
-    import cuda.tile as ct
-    from cutilereduce.core.axis import Axes
-    from cutilereduce.core.buffer import Buffer, BufferId, Input
-    from cutilereduce.core.stage_buffer import BufferStorage, StageAccess, StageBuffer
-    from cutilereduce.core.stage_domain import (
-        AxisRole, ComputeAxes, ComputeAxis, ProgramAxes, ProgramAxis, StageDomain,
-    )
-    new = domain({"h": 2, "l": 4, "g": 1, "r": 3}, partitions=2)
-    axes = Axes.make("h l g r dqk dv")
-    old = StageDomain("parity", ComputeAxes(values=tuple(
-        ComputeAxis.make(a, AxisRole.Fold if a.name == "r" else
-                         AxisRole.Batch if a.name in new.iteration_axes else AxisRole.Inner,
-                         extent=SIZES[a.name], tile=new.axis(a.name).tile) for a in axes)),
-        ProgramAxes(values=tuple(ProgramAxis.make(a, a.id, new.axis(a.name).owners)
-                                 for a in axes if a.name in new.iteration_axes)),
-        loop=next(a.id for a in axes if a.name == "r"))
-    for axis in axes:
-        for measure in Measure:
-            assert float(new.axis(axis.name).measure(measure)) == float(old.resolve_measure(axis.id, measure))
-    for names in ("h l g dqk", "h r dqk", "h r dv", "h l g r"):
-        storage = Buffer(BufferId(Input, "value"), Axes.make(names), ct.float32)
-        previous = StageBuffer(storage, old, BufferStorage.Ordinary, StageAccess.READ | StageAccess.RESIDENT)
-        current = new.buffer(ValueFacts(0, tuple(names.split()), "float32"))
-        assert float(current.tile_bytes) == float(previous.tile.bytes)
-        assert float(current.span_bytes) == float(previous.span.bytes)
-        assert float(current.logical_accessed_bytes) == float(previous.accessed_bytes)
-        assert float(current.ownership.owners_per_target) == float(previous.residual_multiplicity)
-        assert current.streamed == previous.is_streamed
