@@ -1,10 +1,10 @@
-# Experimental fold compiler: design notes
+# CutileReduce fold compiler: design notes
 
 Long-form design notes and rationale. The user-facing contract, scope, and
 status live in [README.md](README.md); where the two disagree, the README is
 authoritative.
 
-This package explores a user interface in which a fold is described by its
+This package implements a user interface in which a fold is described by its
 logical tensor interactions and its algebra, rather than by handwritten fused
 tile callbacks. Its output is a target-independent tensor program: it makes
 contractions, reductions, surviving axes, dtypes, and materialization
@@ -15,23 +15,27 @@ boundaries explicit before target-specific CPU or cuTile emission.
 The implementation is organized by responsibility:
 
 ```text
-experimental/
-  ir/                 Scoped tensor SSA, PrecisionPolicy, map VJPs, rewrite passes
+cutilereduce/
+  core/               Symbolic expressions, polynomials, and accounting measures
+  ir/                 Scoped tensor SSA, PrecisionPolicy, map VJPs, rewrite passes,
+                      shared RegionPlan (fusion/liveness/reuse) and ContractionPlan
   algebra/            @record carriers, Monoid/FoldAlgebra definitions and fallbacks
   compiler/           FoldSpec, @fold / FoldOperator, region and backward lowering
-  planning/           Schedule templates, 5-primitive PrimitivePlan, ownership, targets
+  planning/           Schedule templates, 5-primitive PrimitivePlan, TiledStage SSA,
+                      ownership, analytical sweeps, and stagewise tuning
   backends/
     reference.py      Deterministic tensor-region and PrimitivePlan interpreter
     cpu/
       _loops.py       CPU-private recursive loop nest lowered from PrimitivePlan
       schedule.py     CPU schedule specialization and storage decisions
+      fusion.py       CPU at::vec SIMD / 16-row L1 strip-mined emitter over RegionPlan
       regions.py      Tensor-region → ATen / SIMD C++ emission
       codegen.py      Scheduled stages → C++ loops, buffers, and writes
       runtime.py      Extension compilation, argument binding, autograd execution
       cost.py         Analytical schedule costs and selection
       benchmark.py    Timing and memory measurements
     cutile/
-      schedule.py     CuTile schedule specialization into PrimitivePlan
+      schedule.py     CuTile schedule specialization into PrimitivePlan / TiledStage
       regions.py      Tensor-region → CuTile function emission
       codegen.py      Scheduled stages → CuTile kernels
       runtime.py      Multi-stage launch and autograd runtime
@@ -55,9 +59,9 @@ on GPU hardware in this environment.
 The top-level public surface is restricted to authoring, backend/hardware
 description and shared analyze/compile/tune entry points. Advanced imports live
 in their owning packages; see README.md and PLANNING.md for current contracts.
-Backend entry points are also available from `experimental.backends.cpu` and
-`experimental.backends.cutile`. Internal imports should use the canonical
-subpackages above; the former flat implementation module paths are removed.
+Backend entry points are also available from `cutilereduce.backends.cpu` and
+`cutilereduce.backends.cutile`. Internal imports should use the canonical
+subpackages above.
 
 The experiment separates three concerns:
 
@@ -101,7 +105,7 @@ the entire operation set. CuTile supports the set except `log1p` and `expm1`:
 emission raises an explicit error rather than replacing them with unstable
 naive formulas. Recipes containing those operations have the same limitation.
 
-`examples/experimental_teacher_tower.py` constructs a three-predictor
+`examples/teacher_tower.py` constructs a three-predictor
 cross-entropy tower using ordinary `Product` algebras. Each next predictor's
 logits are detached only in their teacher-weight role; their own student loss
 still differentiates them. The real teacher uses compact integer class indices

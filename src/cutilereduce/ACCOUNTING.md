@@ -111,16 +111,15 @@ through `resolve_writes`. `resolve_writes(program, shared_commit=None)` leaves
 shared reductions unresolved for another implementation to select. Requesting a
 plain store for multiple contributors is rejected.
 
-Tests use nontrivial `h,l,g,r`, compare every domain measure and buffer
-multiplicity against the legacy accounting, and compare generic contributor
-sets with scheduled write ownership. Equal tile volumes are explicitly tested:
+Tests use nontrivial `h,l,g,r` and compare generic contributor sets with
+scheduled write ownership. Equal tile volumes are explicitly tested:
 head/query tile trades change key/value residency, and `l/g` trades can change
 replication through tails even when GEMM M is identical.
 
 Run the target-free worked example with:
 
 ```console
-uv run -m examples.experimental_accounting
+uv run -m examples.accounting
 ```
 
 This delivers the general accounting foundation. Physical register allocation,

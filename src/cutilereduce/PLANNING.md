@@ -3,12 +3,12 @@
 `PlanningProblem` combines a lowered `FoldProgram`, an explicit
 `BackendModel`, and optional logical-size bindings. Construction, region
 analysis, schedule costing, and candidate sweeps require no device discovery,
-compilation, or kernel execution. The legacy callback path remains unchanged.
+compilation, or kernel execution.
 
 ```python
 from cutilereduce.planning.analysis import PlanningProblem
 from cutilereduce.backends.cutile.analysis import cutile_analytical_target
-from examples.experimental_attention import operator
+from examples.attention import operator
 
 program = operator().lower()
 target = cutile_analytical_target(
@@ -176,17 +176,20 @@ report; symbolic expression strings in it are not executable serialization.
 Run the CPU-only demonstration with:
 
 ```console
-uv run -m examples.experimental_planning --backend cutile --length 1024 --backward --json /tmp/sweep.json
+uv run -m examples.planning --backend cutile --length 1024 --backward --json /tmp/sweep.json
 ```
 
-## CPU realization and buffer reuse
+## Intra-tile planning, CPU realization, and buffer reuse
 
-The CPU region emitter now groups compatible FP32/FP64 expressions into native
-SIMD loops, including named-axis broadcasting, comparisons/masks, and common
-transcendentals. Trailing sum/max reductions can consume expressions directly;
-a pointwise result and its trailing row sum can be produced in one pass. Batched
-dot contractions use fused multiply/reduce loops; matrix contractions continue
-to use ATen GEMMs. Actual tensor strides select SIMD contiguous/broadcast loads
+Target-neutral intra-tile planning lives in `cutilereduce.ir.region_plan`
+(`RegionPlan` / `RegionPlanConfig`) and `cutilereduce.ir.contraction`
+(`ContractionPlan`). The CPU region emitter lowers `RegionPlan` into native
+SIMD loops (`at::vec`), 16-row L1 strip-mined `RowPipeline`s, O(1) indexed
+gathers/updates, and 2D ATen GEMMs (`at::mm`, in-place `addmm_`, and `mm_out`).
+Trailing sum/max reductions can consume expressions directly; a pointwise
+result and its trailing row sum can be produced in one pass; compatible
+pointwise steps merge across independent GEMMs to recycle multiple last-use
+buffers in place. Actual tensor strides select SIMD contiguous/broadcast loads
 or a scalar strided loop, with scalar tails. Cheap shared arithmetic can be
 recomputed inside its consumers to avoid a whole-tensor temporary.
 
@@ -205,7 +208,7 @@ precision narrowing or fast-math compiler flags. The local extension uses
 `-march=native`; AVX2-capable builds use ATen's vectorized math implementation.
 This is local compilation, not a portable binary distribution.
 
-`examples.experimental_cpu_single_tile` is the reproducible attention comparison
+`examples.cpu_single_tile` is the reproducible attention comparison
 against eager PyTorch. It validates outputs and random-cotangent input gradients,
 checks one tile and direct gradient stores, and alternates benchmark order.
 Compilation is excluded from its steady-state timings.
@@ -219,9 +222,10 @@ cheap arithmetic. The dense resident-byte model remains a conservative proxy,
 and timing rates have not been calibrated to the new native kernels.
 
 The CPU tile experiment and raw local measurements are in
-[benchmarks/experimental_cpu_attention](../../../benchmarks/experimental_cpu_attention/README.md).
-`examples.experimental_cpu_tiles` compares query/fold tiles and independent
-backward layouts, validating random-cotangent gradients at each thread count.
+[benchmarks/experimental_cpu_attention](../../benchmarks/experimental_cpu_attention/README.md).
+`examples.cpu_tiles` supports `--workload {attention, causal_attention, xentropy, attention_matmul}`
+and compares query/fold tiles and independent backward layouts, validating
+random-cotangent gradients at each thread count.
 
 Linux builds enable OpenMP compile/link flags when PyTorch provides OpenMP, and
 build flags participate in the extension cache key. Singleton task schedules
@@ -240,14 +244,14 @@ CPU cache assumptions and GPU occupancy/communication implementations.
 
 `make bench_cpu` tunes forward and finalize independently at each thread count,
 validates/times the single CPU embed implementation, and benchmarks the compatible
-composition against eager PyTorch and SDPA. The per-stage shortlist is controlled
-by `BENCH_CPU_SHORTLIST` (default 10); tuning repetitions use
-`BENCH_CPU_TUNE_ITERATIONS` (default 100). The report's `tuning_searches` contains
+composition against eager PyTorch (and SDPA for attention). The per-stage shortlist
+is controlled by `BENCH_CPU_SHORTLIST` (default 20); tuning repetitions use
+`BENCH_CPU_TUNE_ITERATIONS` (default 10). The report's `tuning_searches` contains
 analytical search metadata, stage measurements/failures and the selected stages.
 The direct CLI equivalent is:
 
 ```bash
-uv run -m examples.experimental_cpu_tiles --length 512 --threads 1 4 \
+uv run -m examples.cpu_tiles --workload attention --length 512 --threads 1 4 \
   --only full --tune-shortlist 3 --tune-iterations 10 \
   --json /tmp/cpu-independent.json
 ```

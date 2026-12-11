@@ -52,8 +52,8 @@ properties and commit modes: [512.json](512.json), [2048.json](2048.json).
 From the repository root:
 
 ```console
-uv run -m examples.experimental_cpu_tiles --length 512 --only full query_128 full_forward_backward_query_128 --threads 1 4 --iterations 300 --json /tmp/cpu-tiles-512.json
-uv run -m examples.experimental_cpu_tiles --length 2048 --only full query_128 --threads 1 4 --iterations 120 --json /tmp/cpu-tiles-2048.json
+uv run -m examples.cpu_tiles --length 512 --only full query_128 full_forward_backward_query_128 --threads 1 4 --iterations 300 --json /tmp/cpu-tiles-512.json
+uv run -m examples.cpu_tiles --length 2048 --only full query_128 --threads 1 4 --iterations 120 --json /tmp/cpu-tiles-2048.json
 ```
 
 Omit `--only` to run the broader candidate sweep. `--dimension`, `--warmup`, and
@@ -79,7 +79,7 @@ manual experiment, where query-tiled backward was best. The model remains a
 heuristic, and the wider search alone does not guarantee a measured improvement.
 
 ```console
-uv run -m examples.experimental_cpu_tiles --length 2048 --only query_128 --threads 1 4 --iterations 80 --analytical-shortlist 1 --max-candidates 16384 --json /tmp/cpu-independent-2048.json
+uv run -m examples.cpu_tiles --length 2048 --only query_128 --threads 1 4 --iterations 80 --analytical-shortlist 1 --max-candidates 16384 --json /tmp/cpu-independent-2048.json
 ```
 
 At 2048 tokens both thread counts selected tree forward with query tiles 128

@@ -5,10 +5,8 @@ the compiler decides **how**: backward, tiling, loops, kernel boundaries,
 storage, and write strategy. Correctness comes from the algebra's laws;
 performance from the planner and backend.
 
-This package is the intended **replacement** for `cutilereduce.fold`. The
-callback-based path remains as a correctness and performance reference, not
-as a supported alternative interface. Design rationale and longer worked
-examples are in [DESIGN.md](DESIGN.md).
+Design rationale and longer worked examples are in [DESIGN.md](DESIGN.md);
+analytical planning and tuning details are in [PLANNING.md](PLANNING.md).
 
 **Scope:** folds, commutative and non-commutative, with forward and backward,
 written in the named-axis DSL. User-facing scans, multi-device folds, and
@@ -94,7 +92,7 @@ axis they do not eliminate, and never see batch axes, tiles, or the map.
 | Stage | Package | In → Out | Owns | Never |
 |---|---|---|---|---|
 | Trace | `compiler` | `FoldOperator` → `FoldProgram` | Symbolic regions (`map_fold`, `project_output`, `embed_output_vjp`, `map_finalize_map_vjp`), map VJPs, commutativity facts | Sizes, target, storage |
-| Optimize | `ir` | `TensorProgram` → `TensorProgram` | Simplification, DCE, contraction discovery/classification, structural zeros | Materialization beyond declared outputs |
+| Optimize | `ir` | `TensorProgram` → `TensorProgram` / `RegionPlan` | Simplification, DCE, contraction discovery/views (`ContractionPlan`), `PrecisionPolicy`, tile-mask guards (`TileMaskGuard`), intra-tile fusion/liveness/buffer reuse (`RegionPlan`) | Materialization beyond declared outputs |
 | Plan | `planning` | `FoldProgram` → `ScheduleSpace` / `PrimitivePlan` | Hardware-independent templates and the 5-primitive stage vocabulary (`MapStage`, `FoldStage`, `MapFoldStage`, `ScanStage`, `MapScanStage`), owner/loop partitions, resident vs streamed inputs, store vs atomic commits | Blocks, warps, threads, SIMD |
 | Specialize | `backends/<t>` | template + sizes + target → `Implementation` | Concrete tiles, program counts, buffers, `PrimitivePlan` lowering, selection | Semantics or algebra |
 | Emit / run | `backends/<t>` | `Implementation` → callable | Codegen, compilation, launch, autograd binding | Silent fallbacks |
@@ -125,10 +123,9 @@ requested and supported.
 
 Inspection and overrides live in their owning packages: `planning.analysis` for
 candidates/reports, `planning.driver` for report selection/tuning,
-`planning.primitives` (`PrimitivePlan`) and `planning.ssa` for scheduled IR, and
-each backend's emission modules for generated source. These APIs remain
-experimental. Former top-level reexports and competing target/CPU selection
-helpers have been removed.
+`planning.primitives` (`PrimitivePlan`) and `planning.ssa` (`TiledStage`) for
+scheduled IR, `ir.region_plan` / `ir.contraction` for intra-tile plans, and
+each backend's emission modules for generated source.
 
 ## Analytical planning and tuning
 
