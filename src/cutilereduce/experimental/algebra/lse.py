@@ -229,7 +229,7 @@ class LogSumExp(FoldAlgebra[ScalarRecord, LSEExecutionState, StructuredValue]):
         scalar = TensorField(dtype=dtype)
         self.semantic = LogAddExpMonoid(dtype)
         self.execution = LSEExecutionMonoid(dtype)
-        self.accumulator = LogWeightedMonoid({"value": scalar}, dtype)
+        self.accumulator = LogWeightedMonoid({"value": scalar}, dtype, base2=True)
 
     def to_execution(self, semantic: ScalarRecord) -> LSEExecutionState:
         self.semantic.validate(semantic, label="LSE semantic factor")
@@ -260,11 +260,22 @@ class LogSumExp(FoldAlgebra[ScalarRecord, LSEExecutionState, StructuredValue]):
         execution: LSEExecutionState,
         semantic_cotangent: ScalarRecord,
     ) -> StructuredValue:
-        semantic = self.to_semantic(execution)
+        self.execution.validate(execution, label="LSE execution carrier")
         self.semantic.validate(semantic_cotangent, label="LSE semantic cotangent")
+        nonempty = execution.normalizer > 0.0
+        safe_normalizer = where(
+            nonempty,
+            execution.normalizer,
+            constant(1.0, execution.normalizer.dtype),
+        )
+        log2_total = where(
+            nonempty,
+            execution.maximum + log2(safe_normalizer),
+            constant(float("-inf"), execution.maximum.dtype),
+        )
         return StructuredValue(
             {
-                "log_weight": -semantic.value,
+                "log_weight": -log2_total,
                 "value": semantic_cotangent.value,
             }
         )
@@ -280,7 +291,8 @@ class LogSumExp(FoldAlgebra[ScalarRecord, LSEExecutionState, StructuredValue]):
         self.semantic.validate(factor, label="LSE semantic factor")
         self.accumulator.validate(accumulator, label="LSE accumulator")
         return ScalarRecord(
-            value=exp(factor.value + accumulator.log_weight) * accumulator.value
+            value=exp2(factor.value * _LOG2E + accumulator.log_weight)
+            * accumulator.value
         )
 
 

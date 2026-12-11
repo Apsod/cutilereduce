@@ -1062,6 +1062,19 @@ def _emit_finalize_stage(
                 fused_add_ops.add(op_idx)
                 _, acc_dtype, _ = eligible_acc[call_out.name]
                 carry_acc_dtype[operation.inputs[0].id] = acc_dtype
+    atomic_destinations = {
+        dict(operation.attributes)["destination"]
+        for operation in (*loop.body, *stage.commits)
+        if operation.op == "atomic_add_relaxed"
+    }
+    result_id_by_name = dict(region.results)
+    fp32_atomic_results = {
+        f"partial_grad_input.{dest}"
+        for dest in atomic_destinations
+        if f"partial_grad_input.{dest}" in result_id_by_name
+        and region.nodes[result_id_by_name[f"partial_grad_input.{dest}"]].dtype
+        in {"bfloat16", "float16"}
+    }
     accumulator_params = {
         res_name: f"acc_{res_name.replace('.', '_')}"
         for res_name, _ in region.results
@@ -1073,6 +1086,7 @@ def _emit_finalize_stage(
         sizes,
         tiles,
         accumulator_params=accumulator_params or None,
+        fp32_results=fp32_atomic_results or None,
     )
     destinations = tuple(
         dict(operation.attributes)["destination"]
@@ -1267,15 +1281,19 @@ def _emit_finalize_stage(
         source = f"state_{carry.argument.name.replace('.', '_')}"
         signature = operation.inputs[0].signature
         acc_dtype = carry_acc_dtype.get(carry.argument.id, signature.dtype)
-        if acc_dtype != signature.dtype:
-            source = f"({source}).astype({_CT_DTYPE[signature.dtype]})"
         if operation.op == "store":
+            if acc_dtype != signature.dtype:
+                source = f"({source}).astype({_CT_DTYPE[signature.dtype]})"
             indices = _tile_indices(signature.axes, coordinates, tiles)
             lines.append(
                 f"    ct.store(grad_{destination.replace('.', '_')}, "
                 f"{_tuple(indices)}, {source})"
             )
         else:
+            if signature.dtype in {"bfloat16", "float16"} and acc_dtype != "float32":
+                source = f"({source}).astype(ct.float32)"
+            elif signature.dtype not in {"bfloat16", "float16"} and acc_dtype != signature.dtype:
+                source = f"({source}).astype({_CT_DTYPE[signature.dtype]})"
             indices = _atomic_indices(signature.axes, coordinates, sizes, tiles)
             lines.append(
                 f"    ct.atomic_add(grad_{destination.replace('.', '_')}, "

@@ -268,6 +268,7 @@ def _emit_region(
     tiles: dict[str, int],
     *,
     accumulator_params: dict[str, str] | None = None,
+    fp32_results: set[str] | None = None,
 ) -> str:
     nested_names: dict[int, str] = {}
     nested_helpers: list[str] = []
@@ -287,7 +288,13 @@ def _emit_region(
 
     collect_nested(region, tiles)
     body = _emit_region_body(
-        name, region, sizes, tiles, nested_names, accumulator_params=accumulator_params
+        name,
+        region,
+        sizes,
+        tiles,
+        nested_names,
+        accumulator_params=accumulator_params,
+        fp32_results=fp32_results,
     )
     if nested_helpers:
         return "\n\n".join((*nested_helpers, body))
@@ -302,6 +309,7 @@ def _emit_region_body(
     nested_names: dict[int, str],
     *,
     accumulator_params: dict[str, str] | None = None,
+    fp32_results: set[str] | None = None,
 ) -> str:
     argument_names = {
         node_id: argument.replace(".", "_") for argument, node_id in region.arguments
@@ -310,6 +318,7 @@ def _emit_region_body(
     domain_nodes = tuple(node for node in region.nodes if node.op == "domain_valid")
     acc_by_node_id: dict[int, str] = {}
     bypass_cast_results: dict[int, int] = {}
+    widen_fp32_results: set[int] = set()
     acc_param_list: list[str] = []
     if accumulator_params:
         for res_name, node_id in region.results:
@@ -327,6 +336,19 @@ def _emit_region_body(
                 else:
                     acc_by_node_id[node_id] = param_name
                 acc_param_list.append(param_name)
+    if fp32_results:
+        for res_name, node_id in region.results:
+            if res_name not in fp32_results or node_id in bypass_cast_results:
+                continue
+            res_node = region.nodes[node_id]
+            if (
+                res_node.op == "cast"
+                and len(res_node.inputs) == 1
+                and region.nodes[res_node.inputs[0]].dtype == "float32"
+            ):
+                bypass_cast_results[node_id] = res_node.inputs[0]
+            elif res_node.dtype in {"bfloat16", "float16"}:
+                widen_fp32_results.add(node_id)
     parameters = ", ".join(
         (
             *argument_names.values(),
@@ -708,6 +730,11 @@ def _emit_region_body(
                 )
         lines.append(f"    {variable} = {expression}")
         values[node.id] = variable
-    results = tuple(values[node_id] for _, node_id in region.results)
+    results = tuple(
+        f"({values[node_id]}).astype(ct.float32)"
+        if node_id in widen_fp32_results
+        else values[node_id]
+        for _, node_id in region.results
+    )
     lines.append(f"    return {_tuple(results)}")
     return "\n".join(lines)

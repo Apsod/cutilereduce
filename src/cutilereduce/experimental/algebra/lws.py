@@ -62,10 +62,12 @@ class LogWeightedMonoid(Monoid[Any]):
         dtype: str = "float32",
         *,
         record_type: type[Any] | None = None,
+        base2: bool = False,
     ):
         if "log_weight" in payload_fields:
             raise ValueError("LWS payload cannot contain a 'log_weight' field")
         self.dtype = dtype
+        self.base2 = base2
         self.payload_fields = dict(payload_fields)
         self.structure = TensorStructure(
             {"log_weight": TensorField(dtype=dtype), **self.payload_fields},
@@ -86,25 +88,27 @@ class LogWeightedMonoid(Monoid[Any]):
     def combine(self, left: StructuredValue, right: StructuredValue) -> Any:
         self.validate(left, label="left LWS value")
         self.validate(right, label="right LWS value")
+        exp_fn = exp2 if self.base2 else exp
+        log_fn = log2 if self.base2 else log
         left_is_high = left.log_weight > right.log_weight
         maximum = where(left_is_high, left.log_weight, right.log_weight)
         nonempty = maximum != float("-inf")
         safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
         left_weight = where(
             nonempty,
-            exp(left.log_weight - safe_maximum),
+            exp_fn(left.log_weight - safe_maximum),
             constant(0.0, self.dtype),
         )
         right_weight = where(
             nonempty,
-            exp(right.log_weight - safe_maximum),
+            exp_fn(right.log_weight - safe_maximum),
             constant(0.0, self.dtype),
         )
         normalizer = left_weight + right_weight
         safe_normalizer = where(nonempty, normalizer, constant(1.0, self.dtype))
         log_weight = where(
             nonempty,
-            maximum + log(safe_normalizer),
+            maximum + log_fn(safe_normalizer),
             constant(float("-inf"), self.dtype),
         )
         fields: dict[str, TensorValue] = {"log_weight": log_weight}
@@ -129,12 +133,14 @@ class LogWeightedMonoid(Monoid[Any]):
         if domain_valid is not None:
             return None
         self.validate(values, label="LWS values")
+        exp_fn = exp2 if self.base2 else exp
+        log_fn = log2 if self.base2 else log
         maximum = reduce_max(values.log_weight, fold_axes)
         nonempty = maximum != float("-inf")
         safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
         weights = where(
             nonempty,
-            exp(values.log_weight - safe_maximum),
+            exp_fn(values.log_weight - safe_maximum),
             full(values.log_weight.axes, 0.0, self.dtype),
         )
         normalizer = reduce_sum(weights, fold_axes)
@@ -142,7 +148,7 @@ class LogWeightedMonoid(Monoid[Any]):
         fields: dict[str, TensorValue] = {
             "log_weight": where(
                 nonempty,
-                maximum + log(safe_normalizer),
+                maximum + log_fn(safe_normalizer),
                 constant(float("-inf"), self.dtype),
             )
         }
@@ -339,7 +345,10 @@ class LogWeightedSum(
         )
         self.execution = LWSExecutionMonoid(resolved_axes, dtype)
         self.accumulator = LogWeightedMonoid(
-            {"scalar": scalar, "value": value}, dtype, record_type=LWSAccumulator
+            {"scalar": scalar, "value": value},
+            dtype,
+            record_type=LWSAccumulator,
+            base2=True,
         )
         self.value_axes = resolved_axes
 
@@ -388,14 +397,26 @@ class LogWeightedSum(
         execution: LWSExecutionState,
         semantic_cotangent: LWSFactor,
     ) -> LWSAccumulator:
-        result = self.to_semantic(execution)
+        self.execution.validate(execution, label="LWS execution carrier")
         self.semantic.validate(semantic_cotangent, label="LWS semantic cotangent")
+        nonempty = execution.normalizer > 0.0
+        safe_normalizer = where(
+            nonempty,
+            execution.normalizer,
+            constant(1.0, execution.normalizer.dtype),
+        )
+        log2_total = execution.maximum + log2(safe_normalizer)
+        result_value = where(
+            nonempty,
+            execution.numerator / safe_normalizer,
+            full(execution.numerator.axes, 0.0, execution.numerator.dtype),
+        )
         return LWSAccumulator(
-            log_weight=-result.log_weight,
+            log_weight=-log2_total,
             scalar=semantic_cotangent.log_weight
             - contract(
                 semantic_cotangent.value,
-                result.value,
+                result_value,
                 over=self.value_axes,
             ),
             value=semantic_cotangent.value,
@@ -411,7 +432,7 @@ class LogWeightedSum(
         del prefix
         self.semantic.validate(factor, label="LWS local factor")
         self.accumulator.validate(accumulator, label="LWS accumulator")
-        scale = exp(factor.log_weight + accumulator.log_weight)
+        scale = exp2(factor.log_weight * math.log2(math.e) + accumulator.log_weight)
         return LWSFactor(
             log_weight=scale
             * (

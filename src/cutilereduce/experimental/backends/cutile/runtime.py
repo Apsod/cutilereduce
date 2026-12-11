@@ -48,12 +48,18 @@ class CompiledCuTileFold:
     backward_module: Any
     source_directory: tempfile.TemporaryDirectory
 
-    def _allocate(self, region, items, device, *, zero=False):
+    def _allocate(self, region, items, device, *, zero=False, dtype_overrides=None):
         import torch
         factory = torch.zeros if zero else torch.empty
-        return {name: factory(tuple(self.sizes[a] for a in region.nodes[i].axes),
-                              dtype=getattr(torch, region.nodes[i].dtype), device=device)
-                for name, i in items}
+        overrides = dtype_overrides or {}
+        return {
+            name: factory(
+                tuple(self.sizes[a] for a in region.nodes[i].axes),
+                dtype=getattr(torch, overrides.get(name, region.nodes[i].dtype)),
+                device=device,
+            )
+            for name, i in items
+        }
 
     def _launch(self, stage, module, arguments, stream):
         import cuda.tile as ct
@@ -169,12 +175,34 @@ class CompiledCuTileFold:
             for name, idx in region.results
             if name.startswith("partial_grad_input.")
         )
-        gradients = self._allocate(region, grad_results, device, zero=True)
+        atomic_destinations = {
+            dict(op.attributes)["destination"]
+            for op in (*finalize.loop.body, *finalize.commits)
+            if op.op == "atomic_add_relaxed"
+        }
+        grad_result_map = dict(grad_results)
+        fp32_atomic_overrides = {
+            f"partial_grad_input.{name}": "float32"
+            for name in atomic_destinations
+            if f"partial_grad_input.{name}" in grad_result_map
+            and region.nodes[grad_result_map[f"partial_grad_input.{name}"]].dtype
+            in {"bfloat16", "float16"}
+        }
+        gradients = self._allocate(
+            region,
+            grad_results,
+            device,
+            zero=True,
+            dtype_overrides=fp32_atomic_overrides,
+        )
         destinations = tuple(dict.fromkeys(dict(op.attributes)["destination"]
                              for op in (*finalize.loop.body, *finalize.commits)
                              if op.op in {"store", "atomic_add_relaxed"}))
         args = tuple(values[b.name] for b in finalize.bindings) + tuple(gradients[f"partial_grad_input.{name}"] for name in destinations)
         self._launch(finalize, self.backward_module, args, stream)
+        for key in fp32_atomic_overrides:
+            target_dtype = getattr(torch, region.nodes[grad_result_map[key]].dtype)
+            gradients[key] = gradients[key].to(target_dtype)
         return tuple(gradients.get(f"partial_grad_input.{name}") for name in self.problem.spec.inputs)
 
     def __call__(self, *inputs):

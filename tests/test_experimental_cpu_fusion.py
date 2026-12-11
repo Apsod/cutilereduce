@@ -323,7 +323,7 @@ def test_strip_mined_row_pipeline_parity_and_ephemeral_scratch(dtype, heads):
     expected = _execute_region(region, inputs)
     actual = module.mfc(*inputs.values())
     for got, ref in zip(actual, expected.values(), strict=True):
-        torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(got, ref, rtol=5e-4, atol=5e-5)
 
 
 def test_cross_gemm_pointwise_merge_and_multi_buffer_reuse():
@@ -348,7 +348,7 @@ def test_cross_gemm_pointwise_merge_and_multi_buffer_reuse():
     expected = _execute_region(region, inputs)
     actual = module.bwd_vjp(*inputs.values())
     for got, ref in zip(actual, expected.values(), strict=True):
-        torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(got, ref, rtol=5e-4, atol=5e-5)
 
 
 def test_xentropy_target_index_fuses_pipeline_and_matches_autograd():

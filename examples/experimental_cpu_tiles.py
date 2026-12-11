@@ -304,7 +304,7 @@ def build_workload(
     if workload == "xentropy":
         sizes = {"l": length, "v": vocab, "d": dimension}
         inputs = (
-            torch.randn(length, dimension, requires_grad=True),
+            (torch.randn(length, dimension) / dimension ** 0.5).requires_grad_(),
             torch.randn(vocab, dimension, requires_grad=True),
             torch.randint(0, vocab, (length,), dtype=torch.int64),
         )
