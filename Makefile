@@ -23,4 +23,4 @@ BENCH_CPU_JSON ?= results/bench_cpu.json
 BENCH_CPU_ARGS ?=
 
 bench_cpu:
-	PYTHONPATH=. uv run -m examples.experimental_cpu_tiles --workload $(BENCH_CPU_WORKLOAD) --length $(BENCH_CPU_LENGTH) --dimension $(BENCH_CPU_DIMENSION) --threads $(BENCH_CPU_THREADS) --iterations $(BENCH_CPU_ITERATIONS) --tune-shortlist $(BENCH_CPU_SHORTLIST) --tune-iterations $(BENCH_CPU_TUNE_ITERATIONS) --json "$(BENCH_CPU_JSON)" --only full $(BENCH_CPU_ARGS)
+	PYTHONPATH=. uv run -m examples.cpu_tiles --workload $(BENCH_CPU_WORKLOAD) --length $(BENCH_CPU_LENGTH) --dimension $(BENCH_CPU_DIMENSION) --threads $(BENCH_CPU_THREADS) --iterations $(BENCH_CPU_ITERATIONS) --tune-shortlist $(BENCH_CPU_SHORTLIST) --tune-iterations $(BENCH_CPU_TUNE_ITERATIONS) --json "$(BENCH_CPU_JSON)" --only full $(BENCH_CPU_ARGS)
