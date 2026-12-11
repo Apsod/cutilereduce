@@ -373,6 +373,24 @@ def simplify_constants(program: TensorProgram) -> TensorProgram:
     """Eliminate elementary identities and redundant casts."""
     nodes: list[TensorNode] = []
     remap: dict[int, int] = {}
+    output_ids = {node_id for _, node_id in program.outputs}
+    users: dict[int, list[TensorNode]] = {node.id: [] for node in program.nodes}
+    for node in program.nodes:
+        for inp in node.inputs:
+            users[inp].append(node)
+
+    def _broadcast_safe_to_narrow(old_node: TensorNode, src_id: int) -> bool:
+        if nodes[src_id].axes == old_node.axes:
+            return True
+        if old_node.id in output_ids:
+            return False
+        if not set(nodes[src_id].axes) <= set(old_node.axes):
+            return False
+        return all(
+            u.op in {"where", "mask_identity", "add", "subtract", "multiply", "divide", "minimum", "maximum", "logical_and", "logical_or", "logical_not"}
+            or u.op.startswith("compare_")
+            for u in users[old_node.id]
+        )
 
     def constant_value(node_id: int) -> int | float | None:
         node = nodes[node_id]
@@ -578,9 +596,9 @@ def simplify_constants(program: TensorProgram) -> TensorProgram:
                     _attribute(cond_node, "value"), bool
                 ):
                     branch = when_true if _attribute(cond_node, "value") else when_false
-                    if nodes[branch].axes == old.axes:
+                    if _broadcast_safe_to_narrow(old, branch):
                         alias = branch
-                elif old.op == "where" and old.dtype == "bool" and nodes[cond].axes == old.axes:
+                elif old.op == "where" and old.dtype == "bool" and _broadcast_safe_to_narrow(old, cond):
                     t_node, f_node = nodes[when_true], nodes[when_false]
                     t_val = (
                         _attribute(t_node, "value")

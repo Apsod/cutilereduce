@@ -12,6 +12,7 @@ from cutilereduce.experimental.ir.passes import (
     IntervalGuard,
     build_tile_mask_guard,
     realize_contraction_precision,
+    specialize_full_domain,
 )
 from cutilereduce.experimental.planning.ssa import (
     ScheduledOperation,
@@ -21,7 +22,15 @@ from cutilereduce.experimental.planning.ssa import (
 )
 
 
-from .regions import _CT_DTYPE, _tuple, _literal, _identifier, _shape, _emit_region
+from .regions import (
+    _CT_DTYPE,
+    _eligible_mma_accumulator_results,
+    _emit_region,
+    _identifier,
+    _literal,
+    _shape,
+    _tuple,
+)
 
 
 def _called_region(operation: ScheduledOperation) -> str:
@@ -80,6 +89,108 @@ def _physical_valid_lines(
 _CT_GUARD_OPS = {"lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}
 
 
+def _is_full_domain(stage: TiledStage) -> bool:
+    """Return True when every tiled axis divides its logical extent evenly."""
+    return all(
+        partition.extent % partition.tile == 0
+        for partition in stage.effective_partitions
+    )
+
+
+def _specialize_stage_region(region: TensorRegion, stage: TiledStage) -> TensorRegion:
+    region = realize_contraction_precision(region)
+    if _is_full_domain(stage):
+        region = specialize_full_domain(region)
+    return region
+
+
+def _render_endpoint(
+    endpoint: IntervalEndpoint,
+    partitions: dict[str, Any],
+    tile_coordinates: dict[str, str],
+) -> str | None:
+    if endpoint.axis is None:
+        return _literal(endpoint.offset)
+    partition = partitions.get(endpoint.axis)
+    if partition is None:
+        return None
+    coordinate = tile_coordinates.get(endpoint.axis, "0")
+    lower = f"({coordinate} * {partition.tile})"
+    bound = (
+        f"ct.minimum({lower} + {partition.tile - 1}, {partition.extent - 1})"
+        if endpoint.is_upper
+        else lower
+    )
+    if endpoint.offset:
+        return f"({bound} + {_literal(endpoint.offset)})"
+    return bound
+
+
+def _monotonic_loop_upper_bound(
+    region: TensorRegion,
+    loop_partition: Any,
+    partitions: dict[str, Any],
+    coordinates: dict[str, str],
+) -> str | None:
+    """Return a tightened exclusive loop_tile upper bound for causal/prefix guards."""
+    if loop_partition.programs != 1:
+        return None
+    guard = build_tile_mask_guard(region)
+    if (
+        not isinstance(guard, IntervalGuard)
+        or guard.op not in {"le", "lt"}
+        or guard.left.axis != loop_partition.axis
+        or guard.left.is_upper
+        or guard.right.axis == loop_partition.axis
+    ):
+        return None
+    right = _render_endpoint(guard.right, partitions, coordinates)
+    if right is None:
+        return None
+    adj = -guard.left.offset - (1 if guard.op == "lt" else 0)
+    numer = f"({right} + {adj})" if adj > 0 else f"({right} - {-adj})" if adj < 0 else right
+    return (
+        f"ct.maximum(0, ct.minimum(({numer}) // {loop_partition.tile} + 1, "
+        f"{loop_partition.tile_count}))"
+    )
+
+
+def _emit_loop_structure(
+    loop_partition: Any,
+    loop_coordinate: str,
+    *,
+    tightened_bound: str | None = None,
+) -> tuple[list[str], list[str], bool, int]:
+    """Return (preamble_lines, for_header_lines, has_extra, base)."""
+    base, remainder = divmod(loop_partition.tile_count, loop_partition.programs)
+    if remainder == 0:
+        if loop_coordinate == "0":
+            bound = tightened_bound or str(base)
+            return [], [f"    for loop_tile in range({bound}):"], False, base
+        return (
+            [f"    loop_offset = {base} * {loop_coordinate}"],
+            [
+                f"    for local_tile in range({base}):",
+                "        loop_tile = loop_offset + local_tile",
+            ],
+            False,
+            base,
+        )
+    return (
+        [
+            f"    loop_size = {base}",
+            f"    loop_extra = {loop_coordinate} < {remainder}",
+            f"    loop_offset = {base} * {loop_coordinate} + ct.minimum({loop_coordinate}, {remainder})",
+        ],
+        [
+            "    for local_tile in range(loop_size):",
+            "        loop_tile = loop_offset + local_tile",
+        ],
+        True,
+        base,
+    )
+
+
 def _tile_mask_guard(
     region: TensorRegion,
     partitions: dict[str, Any],
@@ -90,26 +201,9 @@ def _tile_mask_guard(
     if guard is None:
         return None
 
-    def render_endpoint(endpoint: IntervalEndpoint) -> str | None:
-        if endpoint.axis is None:
-            return _literal(endpoint.offset)
-        partition = partitions.get(endpoint.axis)
-        if partition is None:
-            return None
-        coordinate = tile_coordinates.get(endpoint.axis, "0")
-        lower = f"({coordinate} * {partition.tile})"
-        bound = (
-            f"ct.minimum({lower} + {partition.tile - 1}, {partition.extent - 1})"
-            if endpoint.is_upper
-            else lower
-        )
-        if endpoint.offset:
-            return f"({bound} + {_literal(endpoint.offset)})"
-        return bound
-
     def render_atomic(atom: IntervalGuard) -> str | None:
-        left = render_endpoint(atom.left)
-        right = render_endpoint(atom.right)
+        left = _render_endpoint(atom.left, partitions, tile_coordinates)
+        right = _render_endpoint(atom.right, partitions, tile_coordinates)
         if left is None or right is None:
             return None
         return f"{left} {_CT_GUARD_OPS[atom.op]} {right}"
@@ -206,7 +300,7 @@ def _emit_full_forward_source(
     ):
         raise NotImplementedError("FoldMode.FULL emission expects one map_fold stage")
     regions = {
-        "map_fold": realize_contraction_precision(problem.map_fold),
+        "map_fold": _specialize_stage_region(problem.map_fold, stage),
         "project_output": problem.project_output,
     }
     tiles = {partition.axis: partition.tile for partition in stage.effective_partitions}
@@ -332,7 +426,7 @@ def _emit_partitioned_forward_source(
     partition_count = int(combine_attrs["partition_count"])
     regions = {
         "execution_identity": problem.execution_identity,
-        "map_fold_combine": realize_contraction_precision(problem.map_fold_combine),
+        "map_fold_combine": _specialize_stage_region(problem.map_fold_combine, stage0),
         "execution_combine": realize_contraction_precision(problem.execution_combine),
         "project_output": problem.project_output,
     }
@@ -375,12 +469,15 @@ def _emit_partitioned_forward_source(
         )
         coordinates0[partition.axis] = coordinate
     loop_coordinate = coordinates0.get(loop_partition.axis, "0")
-    base, remainder = divmod(loop_partition.tile_count, loop_partition.programs)
+    tightened0 = _monotonic_loop_upper_bound(
+        problem.map_fold, loop_partition, partition_by_axis, coordinates0
+    )
+    preamble0, for_header0, has_extra0, base = _emit_loop_structure(
+        loop_partition, loop_coordinate, tightened_bound=tightened0
+    )
     lines0.extend(
         (
-            f"    loop_size = {base}",
-            f"    loop_extra = {loop_coordinate} < {remainder}",
-            f"    loop_offset = {base} * {loop_coordinate} + ct.minimum({loop_coordinate}, {remainder})",
+            *preamble0,
             *_initial_state_lines(
                 regions["execution_identity"],
                 regions["map_fold_combine"],
@@ -399,31 +496,33 @@ def _emit_partitioned_forward_source(
         )
         for binding in stage0.resident_bindings
     )
-    lines0.extend(
-        (
-            "    for local_tile in range(loop_size):",
-            "        loop_tile = loop_offset + local_tile",
-        )
+    lines0.extend(for_header0)
+    has_domain_valid0 = any(
+        n.op == "domain_valid" for n in regions["map_fold_combine"].nodes
     )
 
     def load_lines0(indent: str) -> list[str]:
         tile_coordinates = {**coordinates0, loop_partition.axis: "loop_tile"}
-        result = [
-            f"{indent}{line}"
-            for line in _physical_valid_lines(
-                (*problem.spec.batch_axes, *problem.spec.fold_axes),
-                partition_by_axis,
-                tile_coordinates,
-            )
-        ]
+        result: list[str] = []
         region = regions["map_fold_combine"]
-        guard = _tile_mask_guard(
-            problem.map_fold, partition_by_axis, tile_coordinates
+        guard = (
+            None
+            if tightened0 is not None
+            else _tile_mask_guard(problem.map_fold, partition_by_axis, tile_coordinates)
         )
         body_indent = indent
         if guard is not None:
             result.append(f"{indent}if {guard}:")
             body_indent += "    "
+        if has_domain_valid0:
+            result.extend(
+                f"{body_indent}{line}"
+                for line in _physical_valid_lines(
+                    (*problem.spec.batch_axes, *problem.spec.fold_axes),
+                    partition_by_axis,
+                    tile_coordinates,
+                )
+            )
         for binding in stage0.streamed_bindings:
             result.append(
                 _binding_load(
@@ -444,20 +543,22 @@ def _emit_partitioned_forward_source(
                 region, partition_by_axis, tile_coordinates, sizes
             )
         )
-        arguments.append("physical_valid")
+        if has_domain_valid0:
+            arguments.append("physical_valid")
         result.append(
             f"{body_indent}state = map_fold_combine({', '.join(arguments)})"
         )
         return result
 
     lines0.extend(load_lines0("        "))
-    lines0.extend(
-        (
-            "    if loop_extra:",
-            f"        loop_tile = loop_offset + {base}",
+    if has_extra0:
+        lines0.extend(
+            (
+                "    if loop_extra:",
+                f"        loop_tile = loop_offset + {base}",
+            )
         )
-    )
-    lines0.extend(load_lines0("        "))
+        lines0.extend(load_lines0("        "))
     for name, node_id in problem.map_fold.results:
         node = problem.map_fold.nodes[node_id]
         shape = _shape(node.axes, sizes, tiles)
@@ -501,18 +602,61 @@ def _emit_partitioned_forward_source(
             )
         )
         coordinates1[partition.axis] = coordinate
-    lines1.extend(
-        _initial_carrier_lines(
-            regions["execution_identity"], problem.map_fold, sizes, tiles
-        )
-    )
     carrier_positions = {
         name: index
         for index, (name, _) in enumerate(problem.map_fold.results)
     }
-    lines1.append(f"    for part_idx in range({partition_count}):")
-    if save_checkpoints:
-        for name, node_id in problem.map_fold.results:
+    if not save_checkpoints and partition_count >= 1:
+        init_parts = []
+        for index, (name, node_id) in enumerate(problem.map_fold.results):
+            node = problem.map_fold.nodes[node_id]
+            shape = _shape(node.axes, sizes, tiles)
+            indices = ("0", *(coordinates1.get(axis, "0") for axis in node.axes))
+            lines1.append(
+                f"    init_{index} = ct.reshape(ct.load(partial_{name.replace('.', '_')}, "
+                f"{_tuple(indices)}, {_tuple((1, *shape))}, padding_mode=ct.PaddingMode.ZERO), {_tuple(shape)})"
+            )
+            init_parts.append(f"init_{index}")
+        lines1.append(f"    state = {_tuple(tuple(init_parts))}")
+        if partition_count > 1:
+            lines1.append(f"    for part_idx in range(1, {partition_count}):")
+            for index, (name, node_id) in enumerate(problem.map_fold.results):
+                node = problem.map_fold.nodes[node_id]
+                shape = _shape(node.axes, sizes, tiles)
+                indices = (
+                    "part_idx",
+                    *(coordinates1.get(axis, "0") for axis in node.axes),
+                )
+                lines1.append(
+                    f"        part_{index} = ct.reshape(ct.load(partial_{name.replace('.', '_')}, "
+                    f"{_tuple(indices)}, {_tuple((1, *shape))}, padding_mode=ct.PaddingMode.ZERO), {_tuple(shape)})"
+                )
+            combine_args = []
+            for arg_name, _ in regions["execution_combine"].arguments:
+                side, suffix = arg_name.split(".", 1)
+                c_idx = carrier_positions[f"execution.{suffix}"]
+                combine_args.append(f"state[{c_idx}]" if side == "left" else f"part_{c_idx}")
+            lines1.append(f"        state = execution_combine({', '.join(combine_args)})")
+    else:
+        lines1.extend(
+            _initial_carrier_lines(
+                regions["execution_identity"], problem.map_fold, sizes, tiles
+            )
+        )
+        lines1.append(f"    for part_idx in range({partition_count}):")
+        if save_checkpoints:
+            for name, node_id in problem.map_fold.results:
+                node = problem.map_fold.nodes[node_id]
+                shape = _shape(node.axes, sizes, tiles)
+                indices = (
+                    "part_idx",
+                    *(coordinates1.get(axis, "0") for axis in node.axes),
+                )
+                lines1.append(
+                    f"        ct.store(checkpoint_{name.replace('.', '_')}, {_tuple(indices)}, "
+                    f"ct.reshape(state[{carrier_positions[name]}], {_tuple((1, *shape))}))"
+                )
+        for index, (name, node_id) in enumerate(problem.map_fold.results):
             node = problem.map_fold.nodes[node_id]
             shape = _shape(node.axes, sizes, tiles)
             indices = (
@@ -520,26 +664,15 @@ def _emit_partitioned_forward_source(
                 *(coordinates1.get(axis, "0") for axis in node.axes),
             )
             lines1.append(
-                f"        ct.store(checkpoint_{name.replace('.', '_')}, {_tuple(indices)}, "
-                f"ct.reshape(state[{carrier_positions[name]}], {_tuple((1, *shape))}))"
+                f"        part_{index} = ct.reshape(ct.load(partial_{name.replace('.', '_')}, "
+                f"{_tuple(indices)}, {_tuple((1, *shape))}, padding_mode=ct.PaddingMode.ZERO), {_tuple(shape)})"
             )
-    for index, (name, node_id) in enumerate(problem.map_fold.results):
-        node = problem.map_fold.nodes[node_id]
-        shape = _shape(node.axes, sizes, tiles)
-        indices = (
-            "part_idx",
-            *(coordinates1.get(axis, "0") for axis in node.axes),
-        )
-        lines1.append(
-            f"        part_{index} = ct.reshape(ct.load(partial_{name.replace('.', '_')}, "
-            f"{_tuple(indices)}, {_tuple((1, *shape))}, padding_mode=ct.PaddingMode.ZERO), {_tuple(shape)})"
-        )
-    combine_args = []
-    for arg_name, _ in regions["execution_combine"].arguments:
-        side, suffix = arg_name.split(".", 1)
-        c_idx = carrier_positions[f"execution.{suffix}"]
-        combine_args.append(f"state[{c_idx}]" if side == "left" else f"part_{c_idx}")
-    lines1.append(f"        state = execution_combine({', '.join(combine_args)})")
+        combine_args = []
+        for arg_name, _ in regions["execution_combine"].arguments:
+            side, suffix = arg_name.split(".", 1)
+            c_idx = carrier_positions[f"execution.{suffix}"]
+            combine_args.append(f"state[{c_idx}]" if side == "left" else f"part_{c_idx}")
+        lines1.append(f"        state = execution_combine({', '.join(combine_args)})")
 
     project_state = ", ".join(
         f"state[{carrier_positions[name]}]"
@@ -630,7 +763,7 @@ def emit_cutile_source(
         )
     regions = {
         "execution_identity": problem.execution_identity,
-        "map_fold_combine": realize_contraction_precision(problem.map_fold_combine),
+        "map_fold_combine": _specialize_stage_region(problem.map_fold_combine, stage),
         "project_output": problem.project_output,
     }
     tiles = {partition.axis: partition.tile for partition in stage.effective_partitions}
@@ -675,12 +808,15 @@ def emit_cutile_source(
         )
         coordinates[partition.axis] = coordinate
     loop_coordinate = coordinates.get(loop_partition.axis, "0")
-    base, remainder = divmod(loop_partition.tile_count, loop_partition.programs)
+    tightened = _monotonic_loop_upper_bound(
+        problem.map_fold, loop_partition, partition_by_axis, coordinates
+    )
+    preamble, for_header, has_extra, base = _emit_loop_structure(
+        loop_partition, loop_coordinate, tightened_bound=tightened
+    )
     lines.extend(
         (
-            f"    loop_size = {base}",
-            f"    loop_extra = {loop_coordinate} < {remainder}",
-            f"    loop_offset = {base} * {loop_coordinate} + ct.minimum({loop_coordinate}, {remainder})",
+            *preamble,
             *_initial_state_lines(
                 regions["execution_identity"],
                 regions["map_fold_combine"],
@@ -699,29 +835,33 @@ def emit_cutile_source(
         )
         for binding in stage.resident_bindings
     )
-    lines.extend(
-        (
-            "    for local_tile in range(loop_size):",
-            "        loop_tile = loop_offset + local_tile",
-        )
+    lines.extend(for_header)
+    has_domain_valid = any(
+        n.op == "domain_valid" for n in regions["map_fold_combine"].nodes
     )
 
     def load_lines(indent: str) -> list[str]:
         tile_coordinates = {**coordinates, loop_partition.axis: "loop_tile"}
-        result = [
-            f"{indent}{line}"
-            for line in _physical_valid_lines(
-                (*problem.spec.batch_axes, *problem.spec.fold_axes),
-                partition_by_axis,
-                tile_coordinates,
-            )
-        ]
+        result: list[str] = []
         region = regions["map_fold_combine"]
-        guard = _tile_mask_guard(problem.map_fold, partition_by_axis, tile_coordinates)
+        guard = (
+            None
+            if tightened is not None
+            else _tile_mask_guard(problem.map_fold, partition_by_axis, tile_coordinates)
+        )
         body_indent = indent
         if guard is not None:
             result.append(f"{indent}if {guard}:")
             body_indent += "    "
+        if has_domain_valid:
+            result.extend(
+                f"{body_indent}{line}"
+                for line in _physical_valid_lines(
+                    (*problem.spec.batch_axes, *problem.spec.fold_axes),
+                    partition_by_axis,
+                    tile_coordinates,
+                )
+            )
         for binding in stage.streamed_bindings:
             result.append(
                 _binding_load(
@@ -739,18 +879,20 @@ def emit_cutile_source(
         arguments.extend(
             _axis_index_arguments(region, partition_by_axis, tile_coordinates, sizes)
         )
-        arguments.append("physical_valid")
+        if has_domain_valid:
+            arguments.append("physical_valid")
         result.append(f"{body_indent}state = map_fold_combine({', '.join(arguments)})")
         return result
 
     lines.extend(load_lines("        "))
-    lines.extend(
-        (
-            "    if loop_extra:",
-            f"        loop_tile = loop_offset + {base}",
+    if has_extra:
+        lines.extend(
+            (
+                "    if loop_extra:",
+                f"        loop_tile = loop_offset + {base}",
+            )
         )
-    )
-    lines.extend(load_lines("        "))
+        lines.extend(load_lines("        "))
     lines.append(f"    visible = project_output({project_state})")
     owner_indices = tuple(
         coordinates.get(axis, "0") for axis in problem.spec.batch_axes
@@ -902,9 +1044,36 @@ def _emit_finalize_stage(
     )
     if raw_region is None:
         raise ValueError("backward plan requires a finalize region")
-    region = realize_contraction_precision(raw_region)
+    region = _specialize_stage_region(raw_region, stage)
     tiles = {partition.axis: partition.tile for partition in stage.effective_partitions}
-    helper = _emit_region("map_finalize_map_vjp", region, sizes, tiles)
+    call = next(operation for operation in loop.body if operation.op == "call_region")
+    call_output_by_id = {value.id: value for value in call.outputs}
+    eligible_acc = _eligible_mma_accumulator_results(region, sizes, tiles)
+    # Map eligible persistent loop-carry additions directly into ct.mma accumulators.
+    fused_add_by_res: dict[str, str] = {}
+    fused_add_ops: set[int] = set()
+    carry_acc_dtype: dict[int, str] = {}
+    for op_idx, operation in enumerate(loop.body):
+        if operation.op == "add":
+            call_out = call_output_by_id.get(operation.inputs[1].id)
+            if call_out is not None and call_out.name in eligible_acc:
+                carry_var = f"state_{operation.inputs[0].name.replace('.', '_')}"
+                fused_add_by_res[call_out.name] = carry_var
+                fused_add_ops.add(op_idx)
+                _, acc_dtype, _ = eligible_acc[call_out.name]
+                carry_acc_dtype[operation.inputs[0].id] = acc_dtype
+    accumulator_params = {
+        res_name: f"acc_{res_name.replace('.', '_')}"
+        for res_name, _ in region.results
+        if res_name in fused_add_by_res
+    }
+    helper = _emit_region(
+        "map_finalize_map_vjp",
+        region,
+        sizes,
+        tiles,
+        accumulator_params=accumulator_params or None,
+    )
     destinations = tuple(
         dict(operation.attributes)["destination"]
         for operation in (*loop.body, *stage.commits)
@@ -933,19 +1102,21 @@ def _emit_finalize_stage(
     )
     partition_by_axis = {item.axis: item for item in stage.effective_partitions}
     loop_coordinate = coordinates.get(partition.axis, "0")
-    base, remainder = divmod(partition.tile_count, partition.programs)
-    lines.extend(
-        (
-            f"    loop_size = {base}",
-            f"    loop_extra = {loop_coordinate} < {remainder}",
-            f"    loop_offset = {base} * {loop_coordinate} + ct.minimum({loop_coordinate}, {remainder})",
-        )
+    tightened = _monotonic_loop_upper_bound(
+        problem.map_fold, partition, partition_by_axis, coordinates
     )
+    preamble, for_header, has_extra, base = _emit_loop_structure(
+        partition, loop_coordinate, tightened_bound=tightened
+    )
+    lines.extend(preamble)
     for carry in loop.carries:
         shape = _shape(carry.argument.signature.axes, sizes, tiles)
+        init_dtype = carry_acc_dtype.get(
+            carry.argument.id, carry.argument.signature.dtype
+        )
         lines.append(
             f"    state_{carry.argument.name.replace('.', '_')} = "
-            f"ct.zeros({_tuple(shape)}, {_CT_DTYPE[carry.argument.signature.dtype]})"
+            f"ct.zeros({_tuple(shape)}, {_CT_DTYPE[init_dtype]})"
         )
     resident_parameters: dict[int, str] = {}
     for binding, parameter in zip(stage.bindings, stage.parameters, strict=True):
@@ -973,24 +1144,30 @@ def _emit_finalize_stage(
                 )
             )
             resident_parameters[parameter.id] = f"tile_{_identifier(binding.name)}"
-    call = next(operation for operation in loop.body if operation.op == "call_region")
     call_output_by_name = {value.name: value for value in call.outputs}
+    has_domain_valid = any(n.op == "domain_valid" for n in region.nodes)
 
     def emit_iteration(indent: str) -> list[str]:
         tile_coordinates = {**coordinates, partition.axis: "loop_tile"}
-        result = [
-            f"{indent}{line}"
-            for line in _physical_valid_lines(
-                (*problem.spec.batch_axes, *problem.spec.fold_axes),
-                partition_by_axis,
-                tile_coordinates,
-            )
-        ]
-        guard = _tile_mask_guard(problem.map_fold, partition_by_axis, tile_coordinates)
+        result: list[str] = []
+        guard = (
+            None
+            if tightened is not None
+            else _tile_mask_guard(problem.map_fold, partition_by_axis, tile_coordinates)
+        )
         body_indent = indent
         if guard is not None:
             result.append(f"{indent}if {guard}:")
             body_indent += "    "
+        if has_domain_valid:
+            result.extend(
+                f"{body_indent}{line}"
+                for line in _physical_valid_lines(
+                    (*problem.spec.batch_axes, *problem.spec.fold_axes),
+                    partition_by_axis,
+                    tile_coordinates,
+                )
+            )
         loaded: dict[int, str] = dict(resident_parameters)
         for binding, parameter in zip(stage.bindings, stage.parameters, strict=True):
             if parameter.id in loaded:
@@ -1010,12 +1187,20 @@ def _emit_finalize_stage(
         arguments.extend(
             _axis_index_arguments(region, partition_by_axis, tile_coordinates, sizes)
         )
-        arguments.append("physical_valid")
+        if has_domain_valid:
+            arguments.append("physical_valid")
+        for res_name, _ in region.results:
+            if res_name in fused_add_by_res:
+                arguments.append(fused_add_by_res[res_name])
         unpack_vars: list[str] = []
         names: dict[int, str] = {}
         updated_prefixes: list[str] = []
         for res_name, _ in region.results:
-            if res_name in call_output_by_name:
+            if res_name in fused_add_by_res:
+                var = fused_add_by_res[res_name]
+                names[call_output_by_name[res_name].id] = var
+                unpack_vars.append(var)
+            elif res_name in call_output_by_name:
                 var = f"partial_{res_name.replace('.', '_')}"
                 names[call_output_by_name[res_name].id] = var
                 unpack_vars.append(var)
@@ -1036,12 +1221,13 @@ def _emit_finalize_stage(
         )
         for suffix in updated_prefixes:
             result.append(f"{body_indent}state_prefix_{suffix} = next_prefix_{suffix}")
-        for operation in loop.body:
+        for op_idx, operation in enumerate(loop.body):
             if operation.op == "add":
                 carry_name = f"state_{operation.inputs[0].name.replace('.', '_')}"
-                result.append(
-                    f"{body_indent}{carry_name} += {names[operation.inputs[1].id]}"
-                )
+                if op_idx not in fused_add_ops:
+                    result.append(
+                        f"{body_indent}{carry_name} += {names[operation.inputs[1].id]}"
+                    )
                 names[operation.outputs[0].id] = carry_name
             elif operation.op in {"store", "atomic_add_relaxed"}:
                 destination = dict(operation.attributes)["destination"]
@@ -1069,21 +1255,20 @@ def _emit_finalize_stage(
                     )
         return result
 
-    lines.extend(
-        (
-            "    for local_tile in range(loop_size):",
-            "        loop_tile = loop_offset + local_tile",
-        )
-    )
+    lines.extend(for_header)
     lines.extend(emit_iteration("        "))
-    lines.extend(("    if loop_extra:", f"        loop_tile = loop_offset + {base}"))
-    lines.extend(emit_iteration("        "))
+    if has_extra:
+        lines.extend(("    if loop_extra:", f"        loop_tile = loop_offset + {base}"))
+        lines.extend(emit_iteration("        "))
     carry_results = {carry.result.id: carry for carry in loop.carries}
     for operation in stage.commits:
         destination = dict(operation.attributes)["destination"]
         carry = carry_results[operation.inputs[0].id]
         source = f"state_{carry.argument.name.replace('.', '_')}"
         signature = operation.inputs[0].signature
+        acc_dtype = carry_acc_dtype.get(carry.argument.id, signature.dtype)
+        if acc_dtype != signature.dtype:
+            source = f"({source}).astype({_CT_DTYPE[signature.dtype]})"
         if operation.op == "store":
             indices = _tile_indices(signature.axes, coordinates, tiles)
             lines.append(

@@ -102,7 +102,7 @@ def test_cpu_reference_executes_single_owner_tiled_attention_fold():
     assert source.count("ct.mma(") >= 2
     assert "ct.mma(" in source.split("def map_fold_combine", 1)[1]
     assert "ct.reshape(ct.mma(" in source.split("def map_fold_combine", 1)[1]
-    assert "for local_tile in range(loop_size)" in source
+    assert "for loop_tile in range(" in source
     assert "physical_valid =" in source
     assert "physical_valid" not in dict(problem.map_fold_combine.arguments)
     assert any(node.op == "domain_valid" for node in problem.map_fold_combine.nodes)
@@ -300,7 +300,10 @@ def test_factor_mask_uses_logical_indices_and_kills_masked_interactions():
     assert "axis_index_l" in source
     assert "axis_index_r" in source
     assert "mask_identity" not in source
-    assert "if (loop_tile * 4) <=" in source
+    assert (
+        "if (loop_tile * 4) <=" in source
+        or "for loop_tile in range(ct.maximum(0, ct.minimum(" in source
+    )
 
 
 def test_all_masked_lws_is_identity_and_has_zero_input_cotangents():
@@ -428,8 +431,7 @@ def test_cutile_backward_emits_embed_local_accumulation_and_relaxed_atomics():
     )
     assert "physical_valid" not in dict(backward_region.arguments)
     assert any(node.op == "domain_valid" for node in backward_region.nodes)
-    assert "for local_tile in range(loop_size)" in source
-    assert "physical_valid =" in source
+    assert "for local_tile in range(" in source
     assert "ct.atomic_add(grad_query" in source
     assert "memory_order=ct.MemoryOrder.RELAXED" in source
     assert "ct.atomic_add(grad_key" in source

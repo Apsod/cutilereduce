@@ -203,3 +203,151 @@ def test_lower_forward_stage_and_cpu_primitive_plan_tiled_stage():
     realized = backend.realize(prepared, candidate)
     forward_stage = realized.execution.forward_stages[0]
     assert forward_stage.tiled_stage == online_stage
+
+
+def test_lse_lower_fold_accumulate_and_cutile_tier1_codegen():
+    from cutilereduce.experimental.backends.cutile.backend import CuTileBackend
+    from cutilereduce.experimental.backends.cutile.codegen import (
+        emit_cutile_backward_source,
+        emit_cutile_source,
+    )
+    from cutilereduce.experimental.backends.cutile.target import CuTileTarget
+    from examples.experimental_cpu_tiles import build_workload
+
+    backend = CuTileBackend()
+    target = CuTileTarget("offline_gpu", 128)
+
+    # 1. Divisible causal attention: full-domain specialized, tightened causal loop, fused dQ MMA
+    causal = build_workload("causal_attention", length=256, dimension=64, vocab=1024)
+    c_prep = backend.specialize(causal.op.lower(), target, sizes=causal.sizes)
+    c_cand = ScheduleCandidate(
+        "online",
+        (("tile.h", 1), ("tile.l", 64), ("tile.r", 64), ("backward_tile.l", 64), ("backward_tile.r", 64)),
+        True,
+        "r",
+    )
+    c_impl = backend.realize(c_prep, c_cand)
+    c_fwd = emit_cutile_source(c_impl.forward)
+    c_bwd = emit_cutile_backward_source(c_impl.backward)
+    assert "domain_valid" not in c_fwd and "if loop_extra:" not in c_fwd
+    assert "for loop_tile in range(ct.maximum(0, ct.minimum(" in c_fwd
+    assert "domain_valid" not in c_bwd and "if loop_extra:" not in c_bwd
+    assert "state_query_iter +=" not in c_bwd
+    assert "acc_partial_grad_input_query" in c_bwd
+
+    # 2. Divisible xentropy: single-pass exp2 online LogSumExp, fused dContext MMA
+    xe = build_workload("xentropy", length=128, dimension=64, vocab=256)
+    x_prep = backend.specialize(xe.op.lower(), target, sizes=xe.sizes)
+    x_cand = ScheduleCandidate(
+        "online",
+        (("tile.l", 64), ("tile.v", 64), ("backward_tile.l", 64), ("backward_tile.v", 64)),
+        True,
+        "v",
+    )
+    x_impl = backend.realize(x_prep, x_cand)
+    x_fwd = emit_cutile_source(x_impl.forward)
+    x_bwd = emit_cutile_backward_source(x_impl.backward)
+    assert "ct.exp2(" in x_fwd and "ct.exp(" not in x_fwd
+    assert "domain_valid" not in x_fwd and "if loop_extra:" not in x_fwd
+    assert "state_context_iter +=" not in x_bwd
+
+    # 3. Non-divisible padded attention: retains domain_valid / physical_valid
+    padded_sizes = {"h": 1, "l": 100, "r": 100, "dqk": 64, "dv": 64}
+    p_prep = backend.specialize(causal.op.lower(), target, sizes=padded_sizes)
+    p_impl = backend.realize(p_prep, c_cand)
+    p_fwd = emit_cutile_source(p_impl.forward)
+    assert "domain_valid" in p_fwd and "physical_valid" in p_fwd
+
+
+def test_cutile_tier2_bf16_2d_mma_where_folding_and_combine_peeling():
+    from cutilereduce.experimental import FoldSpec, LogWeightedSum, TensorSpec, fold
+    from cutilereduce.experimental.algebra.lws import LWSFactor
+    from cutilereduce.experimental.backends.cutile.backend import CuTileBackend
+    from cutilereduce.experimental.backends.cutile.codegen import (
+        emit_cutile_backward_source,
+        emit_cutile_source,
+    )
+    from cutilereduce.experimental.backends.cutile.target import CuTileTarget
+    from cutilereduce.experimental.ir import PrecisionPolicy, cast, contract
+    from examples.experimental_cpu_tiles import build_workload
+
+    backend = CuTileBackend()
+    target = CuTileTarget("offline_gpu", 128)
+
+    # 1. BF16 attention backward: FP32 carry, fused dQ MMA, single cast at store,
+    #    deduped operand cast, and native 2D ct.mma (no unit batch dim)
+    bf16_spec = FoldSpec(
+        inputs={
+            "query": TensorSpec(("h", "l", "dqk"), dtype="bfloat16"),
+            "key": TensorSpec(("h", "r", "dqk"), dtype="bfloat16"),
+            "value": TensorSpec(("h", "r", "dv"), dtype="bfloat16"),
+        },
+        batch_axes=("h", "l"),
+        fold_axes=("r",),
+        inner_axes=("dqk", "dv"),
+    )
+
+    @fold(
+        spec=bf16_spec,
+        algebra=LogWeightedSum(),
+        read=lambda state: state.value,
+        precision=PrecisionPolicy(
+            matmul_operand_dtype="bfloat16",
+            matmul_accumulator_dtype="float32",
+            allow_matmul_rounding=True,
+        ),
+    )
+    def bf16_op(inputs):
+        return LWSFactor(
+            log_weight=contract(inputs["query"], inputs["key"], over=("dqk",), dtype="float32"),
+            value=cast(inputs["value"], "float32"),
+        )
+
+    bf16_sizes = {"h": 4, "l": 512, "r": 512, "dqk": 128, "dv": 128}
+    bf16_prep = backend.specialize(bf16_op.lower(), target, sizes=bf16_sizes)
+    bf16_cand = ScheduleCandidate(
+        "online",
+        (("tile.h", 1), ("tile.l", 64), ("tile.r", 64), ("backward_tile.l", 64), ("backward_tile.r", 64)),
+        True,
+        "r",
+    )
+    bf16_impl = backend.realize(bf16_prep, bf16_cand)
+    bf16_fwd = emit_cutile_source(bf16_impl.forward)
+    bf16_bwd = emit_cutile_backward_source(bf16_impl.backward)
+
+    assert "state_query_iter = ct.zeros((1, 64, 128), ct.float32)" in bf16_bwd
+    assert "state_query_iter +=" not in bf16_bwd
+    assert "acc_partial_grad_input_query" in bf16_bwd
+    assert "(state_query_iter).astype(ct.bfloat16)" in bf16_bwd
+    assert "ct.zeros((64, 64), ct.float32)" in bf16_fwd
+    assert "ct.zeros((1, 64, 64), ct.float32)" not in bf16_fwd
+    assert bf16_bwd.count("(accumulator_value).astype(ct.bfloat16)") == 1
+    assert "= True" not in bf16_fwd
+
+    # 2. Full-domain xentropy backward: no constant-True where masks
+    xe = build_workload("xentropy", length=128, dimension=64, vocab=256)
+    x_prep = backend.specialize(xe.op.lower(), target, sizes=xe.sizes)
+    x_cand = ScheduleCandidate(
+        "online",
+        (("tile.l", 64), ("tile.v", 64), ("backward_tile.l", 64), ("backward_tile.v", 64)),
+        True,
+        "v",
+    )
+    x_impl = backend.realize(x_prep, x_cand)
+    x_bwd = emit_cutile_backward_source(x_impl.backward)
+    assert "= True" not in x_bwd
+
+    # 3. Partitioned forward combine_partials: peels part_idx = 0
+    part_cand = ScheduleCandidate(
+        "partial_fold",
+        (("tile.h", 1), ("tile.l", 64), ("tile.r", 64), ("partition_count", 4)),
+        False,
+        None,
+    )
+    part_impl = backend.realize(bf16_prep, part_cand)
+    part_fwd = emit_cutile_source(part_impl.forward)
+    combine_section = part_fwd.split("def combine_partials(")[1]
+    assert "for part_idx in range(1, 4):" in combine_section
+    assert "execution_identity()" not in combine_section
+
+

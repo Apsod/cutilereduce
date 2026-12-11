@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from .add import ScalarRecord
 from .base import (
     FinalizeContext,
@@ -17,12 +19,17 @@ from ..ir import (
     TensorValue,
     constant,
     exp,
+    exp2,
     full,
     log,
+    log2,
     reduce_max,
     reduce_sum,
     where,
 )
+
+_LOG2E = math.log2(math.e)
+_LN2 = math.log(2.0)
 
 
 @record
@@ -121,13 +128,13 @@ class LSEExecutionMonoid(Monoid[LSEExecutionState]):
             maximum=maximum,
             normalizer=where(
                 nonempty,
-                exp(left.maximum - safe_maximum),
+                exp2(left.maximum - safe_maximum),
                 constant(0.0, self.dtype),
             )
             * left.normalizer
             + where(
                 nonempty,
-                exp(right.maximum - safe_maximum),
+                exp2(right.maximum - safe_maximum),
                 constant(0.0, self.dtype),
             )
             * right.normalizer,
@@ -139,21 +146,78 @@ class LSEExecutionMonoid(Monoid[LSEExecutionState]):
         *,
         fold_axes: tuple[str, ...],
         domain_valid: TensorValue | None = None,
-    ) -> LSEExecutionState | None:
-        if domain_valid is not None:
-            return None
+    ) -> LSEExecutionState:
         self.validate(values, label="LSE execution carriers")
-        maximum = reduce_max(values.maximum, fold_axes)
+        tile_max_source = (
+            where(
+                domain_valid,
+                values.maximum,
+                full(values.maximum.axes, float("-inf"), self.dtype),
+            )
+            if domain_valid is not None
+            else values.maximum
+        )
+        maximum = reduce_max(tile_max_source, fold_axes)
         nonempty = maximum != float("-inf")
         safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
-        normalizer = reduce_sum(
+        scale_valid = (
+            where(nonempty, domain_valid, full(domain_valid.axes, False, "bool"))
+            if domain_valid is not None
+            else nonempty
+        )
+        scales = where(
+            scale_valid,
+            exp2(values.maximum - safe_maximum),
+            full(values.maximum.axes, 0.0, self.dtype),
+        )
+        normalizer = reduce_sum(scales * values.normalizer, fold_axes)
+        return LSEExecutionState(maximum=maximum, normalizer=normalizer)
+
+    def lower_fold_accumulate(
+        self,
+        initial: LSEExecutionState,
+        values: LSEExecutionState,
+        *,
+        fold_axes: tuple[str, ...],
+        domain_valid: TensorValue | None = None,
+    ) -> LSEExecutionState:
+        """Update the stable LSE carrier in a single exp2 pass over the tile."""
+        self.validate(initial, label="initial LSE execution carrier")
+        self.validate(values, label="LSE execution tile")
+        tile_max_source = (
             where(
-                nonempty,
-                exp(values.maximum - safe_maximum),
-                full(values.maximum.axes, 0.0, self.dtype),
+                domain_valid,
+                values.maximum,
+                full(values.maximum.axes, float("-inf"), self.dtype),
             )
-            * values.normalizer,
-            fold_axes,
+            if domain_valid is not None
+            else values.maximum
+        )
+        tile_maximum = reduce_max(tile_max_source, fold_axes)
+        maximum = where(
+            initial.maximum > tile_maximum,
+            initial.maximum,
+            tile_maximum,
+        )
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        initial_scale = where(
+            nonempty,
+            exp2(initial.maximum - safe_maximum),
+            constant(0.0, self.dtype),
+        )
+        scale_valid = (
+            where(nonempty, domain_valid, full(domain_valid.axes, False, "bool"))
+            if domain_valid is not None
+            else nonempty
+        )
+        tile_scales = where(
+            scale_valid,
+            exp2(values.maximum - safe_maximum),
+            full(values.maximum.axes, 0.0, self.dtype),
+        )
+        normalizer = initial_scale * initial.normalizer + reduce_sum(
+            tile_scales * values.normalizer, fold_axes
         )
         return LSEExecutionState(maximum=maximum, normalizer=normalizer)
 
@@ -171,13 +235,25 @@ class LogSumExp(FoldAlgebra[ScalarRecord, LSEExecutionState, StructuredValue]):
         self.semantic.validate(semantic, label="LSE semantic factor")
         value = semantic.value
         return LSEExecutionState(
-            maximum=value,
+            maximum=value * _LOG2E,
             normalizer=full(value.axes, 1.0, value.dtype),
         )
 
     def to_semantic(self, execution: LSEExecutionState) -> ScalarRecord:
         self.execution.validate(execution, label="LSE execution carrier")
-        return ScalarRecord(value=execution.maximum + log(execution.normalizer))
+        nonempty = execution.normalizer > 0.0
+        safe_normalizer = where(
+            nonempty,
+            execution.normalizer,
+            constant(1.0, execution.normalizer.dtype),
+        )
+        return ScalarRecord(
+            value=where(
+                nonempty,
+                (execution.maximum + log2(safe_normalizer)) * _LN2,
+                constant(float("-inf"), execution.maximum.dtype),
+            )
+        )
 
     def embed(
         self,

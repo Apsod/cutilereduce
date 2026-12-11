@@ -90,6 +90,10 @@ def _contract(
     inputs: list[str],
     sizes: dict[str, int],
     tiles: dict[str, int],
+    *,
+    accumulator_expr: str | None = None,
+    cast_cache: dict[tuple[str, str], str] | None = None,
+    lines: list[str] | None = None,
 ) -> str:
     partition = _attribute(node, "contraction_axes")
     if not isinstance(partition, ContractionAxes):
@@ -149,9 +153,9 @@ def _contract(
         node,
         input_nodes,
         local_sizes,
-        squeeze_unit_batch=False,
-        squeeze_unit_axes=False,
-        allow_lhs_transpose=False,
+        squeeze_unit_batch=True,
+        squeeze_unit_axes=True,
+        allow_lhs_transpose=True,
     )
 
     def render_operand(value: str, view: ContractionOperandView) -> str:
@@ -164,7 +168,20 @@ def _contract(
             and plan.precision.operand_dtype is not None
             and view.source_dtype != plan.precision.operand_dtype
         ):
-            result = f"({result}).astype({_CT_DTYPE[plan.precision.operand_dtype]})"
+            target_ct = _CT_DTYPE[plan.precision.operand_dtype]
+            if (
+                cast_cache is not None
+                and lines is not None
+                and result.isidentifier()
+            ):
+                key = (result, plan.precision.operand_dtype)
+                if key not in cast_cache:
+                    cast_var = f"{result}_{plan.precision.operand_dtype}"
+                    lines.append(f"    {cast_var} = ({result}).astype({target_ct})")
+                    cast_cache[key] = cast_var
+                result = cast_cache[key]
+            else:
+                result = f"({result}).astype({target_ct})"
         if view.mode == "transpose":
             assert view.transposed_shape is not None
             result = f"ct.reshape({result}, {_tuple(view.transposed_shape)})"
@@ -177,11 +194,12 @@ def _contract(
 
     lhs = render_operand(inputs[0], plan.lhs)
     rhs = render_operand(inputs[1], plan.rhs)
-    accumulator = (
-        f"ct.reshape({inputs[2]}, {_tuple(plan.matrix_shape)})"
-        if node.op == "contract_accumulate"
-        else f"ct.zeros({_tuple(plan.matrix_shape)}, {_CT_DTYPE[node.dtype]})"
-    )
+    if node.op == "contract_accumulate":
+        accumulator = f"ct.reshape({inputs[2]}, {_tuple(plan.matrix_shape)})"
+    elif accumulator_expr is not None and plan.output_permutation is None:
+        accumulator = f"ct.reshape({accumulator_expr}, {_tuple(plan.matrix_shape)})"
+    else:
+        accumulator = f"ct.zeros({_tuple(plan.matrix_shape)}, {_CT_DTYPE[node.dtype]})"
     result = f"ct.mma({lhs}, {rhs}, {accumulator})"
     result_shape = _shape(node.axes, sizes, tiles)
     if plan.output_permutation is not None:
@@ -193,11 +211,63 @@ def _contract(
     return result
 
 
+def _eligible_mma_accumulator_results(
+    region: TensorRegion,
+    sizes: dict[str, int],
+    tiles: dict[str, int],
+) -> dict[str, tuple[int, str, str]]:
+    """Return ``result_name -> (contract_node_id, acc_dtype, output_dtype)`` for fused ct.mma accumulation.
+
+    Recognizes both direct single-use ``contract`` results and ``cast(contract(...), low_dtype)``
+    results so BF16/FP16 persistent carries accumulate in FP32 and cast once at store time.
+    """
+    users: dict[int, int] = {}
+    for node in region.nodes:
+        for inp in node.inputs:
+            users[inp] = users.get(inp, 0) + 1
+    local_sizes = {axis: tiles.get(axis, sizes[axis]) for axis in sizes}
+    local_sizes.update(tiles)
+    eligible: dict[str, tuple[int, str, str]] = {}
+    for name, node_id in region.results:
+        if users.get(node_id, 0) != 0:
+            continue
+        result_node = region.nodes[node_id]
+        if result_node.op == "contract":
+            contract_node = result_node
+        elif (
+            result_node.op == "cast"
+            and len(result_node.inputs) == 1
+            and users.get(result_node.inputs[0], 0) == 1
+            and region.nodes[result_node.inputs[0]].op == "contract"
+        ):
+            contract_node = region.nodes[result_node.inputs[0]]
+        else:
+            continue
+        partition = _attribute(contract_node, "contraction_axes")
+        if not isinstance(partition, ContractionAxes):
+            continue
+        if not partition.lhs_free and not partition.rhs_free:
+            continue
+        plan = plan_contraction(
+            contract_node,
+            [region.nodes[i] for i in contract_node.inputs],
+            local_sizes,
+            squeeze_unit_batch=True,
+            squeeze_unit_axes=True,
+            allow_lhs_transpose=True,
+        )
+        if plan.output_permutation is None:
+            eligible[name] = (contract_node.id, contract_node.dtype, result_node.dtype)
+    return eligible
+
+
 def _emit_region(
     name: str,
     region: TensorRegion,
     sizes: dict[str, int],
     tiles: dict[str, int],
+    *,
+    accumulator_params: dict[str, str] | None = None,
 ) -> str:
     nested_names: dict[int, str] = {}
     nested_helpers: list[str] = []
@@ -216,7 +286,9 @@ def _emit_region(
                 )
 
     collect_nested(region, tiles)
-    body = _emit_region_body(name, region, sizes, tiles, nested_names)
+    body = _emit_region_body(
+        name, region, sizes, tiles, nested_names, accumulator_params=accumulator_params
+    )
     if nested_helpers:
         return "\n\n".join((*nested_helpers, body))
     return body
@@ -228,27 +300,53 @@ def _emit_region_body(
     sizes: dict[str, int],
     tiles: dict[str, int],
     nested_names: dict[int, str],
+    *,
+    accumulator_params: dict[str, str] | None = None,
 ) -> str:
     argument_names = {
         node_id: argument.replace(".", "_") for argument, node_id in region.arguments
     }
     index_nodes = tuple(node for node in region.nodes if node.op == "axis_index")
     domain_nodes = tuple(node for node in region.nodes if node.op == "domain_valid")
+    acc_by_node_id: dict[int, str] = {}
+    bypass_cast_results: dict[int, int] = {}
+    acc_param_list: list[str] = []
+    if accumulator_params:
+        for res_name, node_id in region.results:
+            if res_name in accumulator_params:
+                param_name = accumulator_params[res_name]
+                res_node = region.nodes[node_id]
+                if (
+                    res_node.op == "cast"
+                    and len(res_node.inputs) == 1
+                    and region.nodes[res_node.inputs[0]].op == "contract"
+                ):
+                    contract_id = res_node.inputs[0]
+                    acc_by_node_id[contract_id] = param_name
+                    bypass_cast_results[node_id] = contract_id
+                else:
+                    acc_by_node_id[node_id] = param_name
+                acc_param_list.append(param_name)
     parameters = ", ".join(
         (
             *argument_names.values(),
             *(f"axis_index_{node.attribute('axis')}" for node in index_nodes),
             *(("domain_valid",) if domain_nodes else ()),
+            *acc_param_list,
         )
     )
     lines = ["@ct.function", f"def {name}({parameters}):"]
     values: dict[int, str] = dict(argument_names)
+    cast_cache: dict[tuple[str, str], str] = {}
     values.update(
         (node.id, f"axis_index_{node.attribute('axis')}") for node in index_nodes
     )
     values.update((node.id, "domain_valid") for node in domain_nodes)
     for node in region.nodes:
         if node.id in values:
+            continue
+        if node.id in bypass_cast_results:
+            values[node.id] = values[bypass_cast_results[node.id]]
             continue
         if node.op.startswith("associative_scan_") or node.op == "associative_fold":
             combine = _attribute(node, "combine_region")
@@ -594,7 +692,16 @@ def _emit_region_body(
                 if _attribute(node, "exclusive", False):
                     expression = f"({expression}) - ({inputs[0]})"
             case "contract" | "contract_accumulate":
-                expression = _contract(node, input_nodes, inputs, sizes, tiles)
+                expression = _contract(
+                    node,
+                    input_nodes,
+                    inputs,
+                    sizes,
+                    tiles,
+                    accumulator_expr=acc_by_node_id.get(node.id),
+                    cast_cache=cast_cache,
+                    lines=lines,
+                )
             case _:
                 raise NotImplementedError(
                     f"cuTile emission does not support tensor op {node.op!r}"
