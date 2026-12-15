@@ -23,6 +23,7 @@ def schedule_class(problem, candidate):
     p = dict(candidate.parameters)
     axes = (*problem.program.spec.batch_axes, *problem.program.spec.fold_axes)
     fwd_inner = getattr(problem, "forward_tilable_inner_axes", ())
+    fwd_cf_inner = getattr(problem, "forward_chunked_frontier_inner_axes", ())
     bwd_inner = getattr(problem, "backward_tilable_inner_axes", ())
     loop = candidate.loop_axis or problem.program.spec.fold_axes[0]
     commits = ()
@@ -58,8 +59,21 @@ def schedule_class(problem, candidate):
         for a in axes
         if problem.sizes[a] == 1
     )
+    fwd_frontier = p.get("forward_frontier", 1)
     fwd_inner_tiled = tuple(
-        a for a in fwd_inner if p.get(f"tile.{a}", problem.sizes[a]) < problem.sizes[a]
+        a
+        for a in (fwd_cf_inner if fwd_frontier == 2 else fwd_inner)
+        if fwd_frontier == 2
+        or p.get(f"tile.{a}", problem.sizes[a]) < problem.sizes[a]
+    )
+    fwd_chunked_outer = (
+        tuple(
+            a
+            for a in axes
+            if p.get(f"forward_chunk.{a}", problem.sizes[a]) < problem.sizes[a]
+        )
+        if fwd_frontier == 2
+        else ()
     )
     bwd_inner_tiled = (
         tuple(
@@ -95,6 +109,8 @@ def schedule_class(problem, candidate):
         extras,
         singleton,
         fwd_inner_tiled,
+        fwd_frontier,
+        fwd_chunked_outer,
         bwd_inner_tiled,
         bwd_frontier,
         chunked_outer,
@@ -110,10 +126,14 @@ def parameter_values(problem, candidate):
             p[f"embed_tile.{a}"] = min(
                 problem.sizes[a], p.get(f"embed_tile.{a}", p[f"tile.{a}"])
             )
+        p[f"forward_chunk.{a}"] = min(
+            problem.sizes[a], p.get(f"forward_chunk.{a}", problem.sizes[a])
+        )
         p[f"chunk.{a}"] = min(problem.sizes[a], p.get(f"chunk.{a}", problem.sizes[a]))
     fwd_inner = getattr(problem, "forward_tilable_inner_axes", ())
+    fwd_cf_inner = getattr(problem, "forward_chunked_frontier_inner_axes", ())
     bwd_inner = getattr(problem, "backward_tilable_inner_axes", ())
-    for a in fwd_inner:
+    for a in dict.fromkeys((*fwd_inner, *fwd_cf_inner)):
         p[f"tile.{a}"] = min(problem.sizes[a], p.get(f"tile.{a}", problem.sizes[a]))
     for a in bwd_inner:
         default_bwd = p[f"tile.{a}"] if a in fwd_inner else problem.sizes[a]
@@ -122,6 +142,7 @@ def parameter_values(problem, candidate):
         )
     p.setdefault("partition_count", 1)
     p.setdefault("loop_programs", 1)
+    p.setdefault("forward_frontier", 1)
     p.setdefault("backward_frontier", 1)
     return p
 
@@ -131,6 +152,7 @@ def parameterize(problem, candidate):
     implementation = problem.target.realization_factory(problem, candidate)
     axes = (*problem.program.spec.batch_axes, *problem.program.spec.fold_axes)
     fwd_inner = getattr(problem, "forward_tilable_inner_axes", ())
+    fwd_cf_inner = getattr(problem, "forward_chunked_frontier_inner_axes", ())
     bwd_inner = getattr(problem, "backward_tilable_inner_axes", ())
     inner_set = set(problem.program.spec.resolved_inner_axes)
     values = parameter_values(problem, candidate)
@@ -140,7 +162,7 @@ def parameterize(problem, candidate):
             return 1
         if axis in axes:
             return sym.Symbol(f"{prefix}.{axis}")
-        if prefix == "tile" and axis in fwd_inner:
+        if prefix == "tile" and (axis in fwd_inner or axis in fwd_cf_inner):
             return sym.Symbol(f"tile.{axis}")
         if prefix == "backward_tile" and axis in bwd_inner:
             return sym.Symbol(f"backward_tile.{axis}")
@@ -244,12 +266,18 @@ def parameterize(problem, candidate):
                 inner_tiles=lift_inner_tiles(stage.inner_tiles, "backward_tile"),
             )
         if isinstance(stage, ChunkedFrontierStage):
+            chunk_prefix = (
+                "forward_chunk" if stage.direction == "forward" else "chunk"
+            )
+            tile_prefix = (
+                "tile" if stage.direction == "forward" else "backward_tile"
+            )
             chunk_axes = tuple(
                 replace(
                     a,
                     tile=(
-                        sym.Symbol(f"chunk.{a.axis}")
-                        if values.get(f"chunk.{a.axis}", problem.sizes[a.axis])
+                        sym.Symbol(f"{chunk_prefix}.{a.axis}")
+                        if values.get(f"{chunk_prefix}.{a.axis}", problem.sizes[a.axis])
                         < problem.sizes[a.axis]
                         else problem.sizes[a.axis]
                     ),
@@ -260,9 +288,9 @@ def parameterize(problem, candidate):
                 stage,
                 chunk_axes=chunk_axes,
                 outer_tiles=tuple(
-                    (a, tile(a, "backward_tile")) for a, _ in stage.outer_tiles
+                    (a, tile(a, tile_prefix)) for a, _ in stage.outer_tiles
                 ),
-                inner_tiles=lift_inner_tiles(stage.inner_tiles, "backward_tile"),
+                inner_tiles=lift_inner_tiles(stage.inner_tiles, tile_prefix),
             )
         raise NotImplementedError(
             f"no parametric lowering for primitive stage {type(stage)!r}"

@@ -315,9 +315,22 @@ def _analyze_chunked_frontier_stage(
     }
     total_frontier_bytes = sum(frontier_bytes_by_id.values())
 
-    # --- Internal Stage 1: map_finalize_frontier ---
+    is_forward = stage.direction == "forward"
+    fold_axis = problem.program.spec.fold_axes[0]
+    p1_reduce_inner = tuple(
+        d
+        for d in tiled_inner
+        if any(d in v.axes for _, v in p1_facts.arguments)
+    )
+
+    # --- Internal Stage 1: frontier materialization ---
+    s1_name = "map_fold_frontier" if is_forward else "map_finalize_frontier"
     tasks_s1 = product(chunk_tiles.values())
-    steps_s1 = product(inner_tile_counts.values()) if tiled_inner else 1
+    steps_s1 = (
+        product(inner_tile_counts[d] for d in p1_reduce_inner)
+        if p1_reduce_inner
+        else 1
+    )
     p1_tile_cost = p1_cost.subs(tile_dims)
     p1_work_cost = p1_cost.subs(work_dims_p1)
     p1_work = p1_work_cost.work.scale(tasks_s1)
@@ -332,24 +345,37 @@ def _analyze_chunked_frontier_stage(
         acc_b = tasks_s1 * tile_b * k_mult
         p1_reads += acc_b
         p1_unique_reads += DTYPE_BYTES[v.dtype] * elements(v.axes, chunk_extents)
-        if set(v.axes) & set(tiled_inner):
+        if set(v.axes) & set(p1_reduce_inner):
             p1_streamed_reads += acc_b
             p1_streamed_tile += tile_b
         else:
             p1_persistent_tile += tile_b
 
-    p1_stage1_out_bytes = sum(
+    p1_scalar_per_r_bytes = sum(
         DTYPE_BYTES[v.dtype] * elements(v.axes, chunk_extents)
         for name, v in p1_facts.results
         if not name.startswith("frontier.")
     )
-    p1_writes = total_frontier_bytes + p1_stage1_out_bytes
+    p1_scalar_tile_bytes = sum(
+        DTYPE_BYTES[v.dtype] * elements(v.axes, tile_dims)
+        for name, v in p1_facts.results
+        if not name.startswith("frontier.")
+    )
+    if is_forward:
+        scalar_chunk_bytes = chunk_tiles[fold_axis] * p1_scalar_per_r_bytes
+        p1_stage1_out_bytes = 0
+        p1_scratch_bytes = total_frontier_bytes + scalar_chunk_bytes
+    else:
+        scalar_chunk_bytes = 0
+        p1_stage1_out_bytes = p1_scalar_per_r_bytes
+        p1_scratch_bytes = total_frontier_bytes
+    p1_writes = p1_scratch_bytes + p1_stage1_out_bytes
     p1_domain = ScheduleDomain.from_maps(
         chunk_extents,
         tiles=outer_tiles | inner_tiles,
-        owners={**chunk_tiles, **{d: 1 for d in tiled_inner}},
-        iteration_axes=(*outer_axes, *tiled_inner),
-        loop_axes=tiled_inner,
+        owners={**chunk_tiles, **{d: 1 for d in p1_reduce_inner}},
+        iteration_axes=(*outer_axes, *p1_reduce_inner),
+        loop_axes=p1_reduce_inner,
         scope=ExecutionScope("frontier_stage1"),
     )
     p1_resident = (
@@ -359,29 +385,35 @@ def _analyze_chunked_frontier_stage(
     )
     s1_per_chunk = estimate_execution_stage(
         problem.target,
-        "map_finalize_frontier",
-        "backward",
+        s1_name,
+        stage.direction,
         p1_work,
         p1_reads,
         p1_writes,
         0,
         p1_resident,
-        total_frontier_bytes + p1_stage1_out_bytes,
+        p1_writes,
         tasks_s1,
         steps_s1,
-        (RegionInvocation("map_finalize_frontier", p1_tile_cost, tasks_s1, tasks_s1),),
+        (RegionInvocation(s1_name, p1_tile_cost, tasks_s1, tasks_s1),),
         p1_domain,
         streamed_reads=p1_streamed_reads,
         streamed_tile_bytes=p1_streamed_tile,
         persistent_tile_bytes=p1_persistent_tile,
         unique_read_bytes=p1_unique_reads,
         unique_write_bytes=p1_stage1_out_bytes,
-        scratch_bytes=total_frontier_bytes,
+        scratch_bytes=p1_scratch_bytes,
     )
     sub_stages = [_scale_stage_cost(s1_per_chunk, num_chunks)]
 
     # --- Internal Stage 2_g: atomic-free output contractions ---
     fp32_accum_aux = 0
+    combine_tile_cost = (
+        problem.bound_region("execution_combine", tile_dims) if is_forward else None
+    )
+    project_tile_cost = (
+        problem.bound_region("project_output", tile_dims) if is_forward else None
+    )
     for group in cf_plan.stage2_groups:
         s2_cost = s2_costs[group.name]
         s2_fact = s2_facts[group.name]
@@ -416,6 +448,13 @@ def _analyze_chunked_frontier_stage(
             else:
                 s2_persistent_tile += tile_b
 
+        if is_forward and scalar_chunk_bytes != 0:
+            s2_scalar_reads = tasks_s2 * steps_s2 * p1_scalar_tile_bytes
+            s2_reads += s2_scalar_reads
+            s2_streamed_reads += s2_scalar_reads
+            s2_streamed_tile += p1_scalar_tile_bytes
+            s2_scratch += scalar_chunk_bytes
+
         is_chunked_k = any(
             chunk_sizes[k] != sizes[k] for k in group.k_outer_axes
         )
@@ -435,10 +474,39 @@ def _analyze_chunked_frontier_stage(
             s2_fp32_chunk_bytes += DTYPE_BYTES[acc_dtype] * elements(v.axes, chunk_extents)
             full_out = DTYPE_BYTES[v.dtype] * elements(v.axes, sizes)
             s2_out_full_bytes += full_out
-            if is_chunked_k and v.dtype in {"bfloat16", "float16"}:
+            if not is_forward and is_chunked_k and v.dtype in {"bfloat16", "float16"}:
                 fp32_accum_aux += DTYPE_BYTES["float32"] * elements(v.axes, sizes)
 
-        if is_chunked_k:
+        if is_forward:
+            assert combine_tile_cost is not None and project_tile_cost is not None
+            s2_work = s2_work + combine_tile_cost.work.scale(tasks_s2 * steps_s2)
+            s2_work = s2_work + project_tile_cost.work.scale(
+                tasks_s2 / sym.Max(1, chunked_k_count)
+            )
+            # State holds carrier accumulator + per-step scalar carrier.
+            s2_acc_tile_bytes = s2_acc_tile_bytes + p1_scalar_tile_bytes
+            if is_chunked_k:
+                # Double-buffered scalar carrier + carrier_inner scratch across r chunks.
+                fp32_accum_aux += s2_out_full_bytes + 2 * sum(
+                    DTYPE_BYTES[v.dtype] * elements(v.axes, sizes)
+                    for name, v in p1_facts.results
+                    if not name.startswith("frontier.")
+                )
+                rmw_read_frac = sym.SaturateSub(chunked_k_count, 1) / sym.Max(
+                    1, chunked_k_count
+                )
+                rmw_reads_per_chunk = (
+                    s2_fp32_chunk_bytes + p1_scalar_per_r_bytes
+                ) * rmw_read_frac
+                s2_reads += rmw_reads_per_chunk
+                s2_unique_reads += rmw_reads_per_chunk
+                # Final r-chunk writes output (+ optional saved carrier); prior chunks write carrier.
+                s2_writes = s2_fp32_chunk_bytes + p1_scalar_per_r_bytes
+                s2_unique_writes = s2_writes
+            else:
+                s2_writes = s2_out_chunk_bytes + p1_scalar_per_r_bytes
+                s2_unique_writes = s2_writes
+        elif is_chunked_k:
             # First chunk along k overwrites (0 RMW reads); remaining chunks RMW.
             rmw_read_frac = sym.SaturateSub(chunked_k_count, 1) / sym.Max(1, chunked_k_count)
             rmw_reads_per_chunk = s2_fp32_chunk_bytes * rmw_read_frac
@@ -472,7 +540,7 @@ def _analyze_chunked_frontier_stage(
         s2_per_chunk = estimate_execution_stage(
             problem.target,
             group.name,
-            "backward",
+            stage.direction,
             s2_work,
             s2_reads,
             s2_writes,
@@ -492,7 +560,7 @@ def _analyze_chunked_frontier_stage(
         )
         sub_stages.append(_scale_stage_cost(s2_per_chunk, num_chunks))
 
-    return tuple(sub_stages), 0, total_frontier_bytes + fp32_accum_aux, 0
+    return tuple(sub_stages), 0, p1_scratch_bytes + fp32_accum_aux, 0
 
 
 def analyze_primitive_stage(problem, stage: PrimitiveStage, sizes: dict):
@@ -884,6 +952,12 @@ def analyze_primitive_plan(problem, plan: PrimitivePlan) -> ScheduleCost:
         ):
             fused_forward = True
             fused_save_carrier = stage.save_carrier
+        elif (
+            isinstance(stage, ChunkedFrontierStage)
+            and stage.direction == "forward"
+        ):
+            fused_forward = True
+            fused_save_carrier = has_backward
         est, p_bytes, s_bytes, c_bytes = analyze_primitive_stage(
             problem, stage, sizes
         )
@@ -902,7 +976,7 @@ def analyze_primitive_plan(problem, plan: PrimitivePlan) -> ScheduleCost:
 
     if fused_forward:
         saved = carrier if (fused_save_carrier and has_backward) else 0
-        auxiliary = saved
+        auxiliary = saved + scratch
     else:
         saved = (carrier + checkpoints) if has_backward else 0
         auxiliary = sym.Max(partials + carrier + checkpoints, scratch + carrier)

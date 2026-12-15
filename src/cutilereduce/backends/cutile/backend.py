@@ -30,7 +30,32 @@ def _cutile_primitive_plan(program, forward, backward) -> PrimitivePlan:
     )
     inner_set = set(program.spec.resolved_inner_axes)
     stages: list[PrimitiveStage] = []
-    if len(f_stages) == 1:
+    if any(b.name == "frontier_chunk" for b in forward.implementation.buffers):
+        stage1 = f_stages[0]
+        s1_attrs = dict(stage1.epilogue[0].attributes)
+        chunks_map = dict(s1_attrs["chunks"])
+        outer_axes = (*program.spec.batch_axes, *program.spec.fold_axes)
+        sizes_map = dict(forward.shape)
+        part_by_axis = {p.axis: p for p in stage1.effective_partitions}
+        chunk_axes = tuple(
+            ScheduledAxis(a, chunks_map[a], sizes_map[a]) for a in outer_axes
+        )
+        outer_tiles = tuple((a, part_by_axis[a].tile) for a in outer_axes)
+        f_inner_tiles = tuple(
+            (a, part_by_axis[a].tile) for a in s1_attrs["tiled_inner"]
+        )
+        stages.append(
+            ChunkedFrontierStage(
+                name="map_fold",
+                region="map_fold",
+                chunk_axes=chunk_axes,
+                outer_tiles=outer_tiles,
+                inner_tiles=f_inner_tiles,
+                direction="forward",
+                tiled_stages=f_stages,
+            )
+        )
+    elif len(f_stages) == 1:
         (f_stage,) = f_stages
         f_inner_tiles = tuple(
             (p.axis, p.tile)
@@ -310,10 +335,17 @@ class CuTileBackend:
     def compile(self, implementation):
         program = implementation.backend_program
         execution = implementation.execution
+        first_tiled = (
+            execution.stages[0].tiled_stages[0]
+            if isinstance(execution, PrimitivePlan)
+            and isinstance(execution.stages[0], ChunkedFrontierStage)
+            else execution.stages[0].tiled_stage
+            if isinstance(execution, PrimitivePlan)
+            else None
+        )
         if (
             not isinstance(execution, PrimitivePlan)
-            or execution.stages[0].tiled_stage
-            is not implementation.forward.implementation.stages[0]
+            or first_tiled is not implementation.forward.implementation.stages[0]
         ):
             raise ValueError(
                 "cuTile implementation and analyzed execution IR disagree"

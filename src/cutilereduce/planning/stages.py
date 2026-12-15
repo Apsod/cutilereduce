@@ -112,7 +112,7 @@ def namespace(prepared):
 
 def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
     """Describe the callable units shared by the current CPU/cuTile runtimes."""
-    from .analysis import tilable_inner_axes
+    from .analysis import forward_chunked_frontier_inner_axes, tilable_inner_axes
 
     sizes, program = dict(prepared.sizes), prepared.program
     fwd_inner, bwd_inner = (
@@ -120,8 +120,21 @@ def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
         if prepared.analytical_target.tile_inner_axes
         else ((), ())
     )
+    fwd_cf_inner = (
+        forward_chunked_frontier_inner_axes(program)
+        if (
+            prepared.analytical_target.tile_inner_axes
+            and prepared.analytical_target.supports_chunked_frontier
+        )
+        else ()
+    )
     p = parameter_values_from_sizes(
-        program, sizes, candidate, fwd_inner=fwd_inner, bwd_inner=bwd_inner
+        program,
+        sizes,
+        candidate,
+        fwd_inner=fwd_inner,
+        bwd_inner=bwd_inner,
+        fwd_cf_inner=fwd_cf_inner,
     )
     axes = (*program.spec.batch_axes, *program.spec.fold_axes)
 
@@ -146,15 +159,25 @@ def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
     )
     outputs = Artifact("outputs", signature(program.project_output))
     cotangents = Artifact("cotangents", outputs.representation)
+    is_fwd_chunked = p.get("forward_frontier", 1) == 2
     forward_params = tuple((f"tile.{a}", p[f"tile.{a}"]) for a in axes) + tuple(
-        (f"tile.{a}", p[f"tile.{a}"]) for a in fwd_inner if p[f"tile.{a}"] < sizes[a]
+        (f"tile.{a}", p[f"tile.{a}"])
+        for a in (fwd_cf_inner if is_fwd_chunked else fwd_inner)
+        if is_fwd_chunked or p[f"tile.{a}"] < sizes[a]
     )
-    if candidate.family.startswith("partial"):
+    if is_fwd_chunked:
+        forward_params += (("forward_frontier", 2),) + tuple(
+            (f"forward_chunk.{a}", p[f"forward_chunk.{a}"])
+            for a in axes
+            if p[f"forward_chunk.{a}"] < sizes[a]
+        )
+    elif candidate.family.startswith("partial"):
         forward_params += (("partition_count", p["partition_count"]),)
+    fwd_mode_id = "chunked_frontier" if is_fwd_chunked else candidate.family
     forward = Stage(
         "forward",
         "forward",
-        (namespace_key, "forward", candidate.family, forward_params),
+        (namespace_key, "forward", fwd_mode_id, forward_params),
         (inputs,),
         (outputs,),
         forward_params,
@@ -254,7 +277,7 @@ def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
 
 
 def parameter_values_from_sizes(
-    program, sizes, candidate, *, fwd_inner=(), bwd_inner=()
+    program, sizes, candidate, *, fwd_inner=(), bwd_inner=(), fwd_cf_inner=()
 ):
     # Reuse canonical fallback semantics without constructing another planner.
     from types import SimpleNamespace
@@ -264,6 +287,7 @@ def parameter_values_from_sizes(
             program=program,
             sizes=sizes,
             forward_tilable_inner_axes=fwd_inner,
+            forward_chunked_frontier_inner_axes=fwd_cf_inner,
             backward_tilable_inner_axes=bwd_inner,
         ),
         candidate,
@@ -277,12 +301,21 @@ def stage_candidates(problem, parameter_domains=None):
     )
     axes = (*problem.program.spec.batch_axes, *problem.program.spec.fold_axes)
     fwd_inner = problem.forward_tilable_inner_axes
+    fwd_cf_only_inner = tuple(
+        a for a in problem.forward_chunked_frontier_inner_axes if a not in fwd_inner
+    )
     bwd_inner = problem.backward_tilable_inner_axes
     fwd_axes = (*axes, *fwd_inner)
     full = {f"tile.{a}": (problem.sizes[a],) for a in fwd_axes}
     backward_domains = {
-        k: v for k, v in domains.items() if not k.startswith("embed_tile.")
+        k: v
+        for k, v in domains.items()
+        if not k.startswith(("embed_tile.", "forward_chunk."))
+        and k != "forward_frontier"
+        and k not in {f"tile.{a}" for a in fwd_cf_only_inner}
     }
+    if problem.supports_forward_chunked_frontier:
+        backward_domains["forward_frontier"] = (1,)
     forward_domains = {
         k: v
         for k, v in domains.items()
@@ -369,6 +402,8 @@ def stage_candidates(problem, parameter_domains=None):
                 embed_domains[name] = (choices[0],)
         if problem.supports_chunked_frontier:
             embed_domains["backward_frontier"] = (1,)
+        if problem.supports_forward_chunked_frontier:
+            embed_domains["forward_frontier"] = (1,)
         for a in problem.program.spec.batch_axes:
             embed_domains.setdefault(f"embed_tile.{a}", tuple(sorted(tile_domains[a])))
         yield from problem.candidates(backward=True, parameter_domains=embed_domains)

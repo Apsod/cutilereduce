@@ -340,6 +340,46 @@ def tilable_inner_axes(program: FoldProgram) -> tuple[tuple[str, ...], tuple[str
     return fwd_inner, bwd_inner
 
 
+def forward_chunked_frontier_inner_axes(program: FoldProgram) -> tuple[str, ...]:
+    """Return inner axes eligible for 2-stage chunked-frontier forward tiling."""
+    from cutilereduce.ir.facts import inner_axis_roles
+
+    inner = program.spec.resolved_inner_axes
+    if not inner:
+        return ()
+    fwd_globals = frozenset(program.spec.inputs)
+    roles = inner_axis_roles(program.map_fold, inner, global_arguments=fwd_globals)
+    if not any(roles.get(a) in {"free_only", "reduce_and_free"} for a in inner):
+        return ()
+    return tuple(
+        a
+        for a in inner
+        if roles.get(a) in {"reduce_only", "reduce_and_free", "free_only"}
+    )
+
+
+def supports_forward_chunked_frontier(program: FoldProgram) -> bool:
+    """Return True if ``program`` can lower forward to a 2-stage chunked-frontier schedule."""
+    fwd_cf_inner = forward_chunked_frontier_inner_axes(program)
+    if not fwd_cf_inner:
+        return False
+    from cutilereduce.ir.facts import build_forward_chunked_frontier_plan
+
+    try:
+        build_forward_chunked_frontier_plan(
+            program.map_fold,
+            program.execution_combine,
+            program.project_output,
+            program.spec.batch_axes,
+            program.spec.fold_axes,
+            fwd_cf_inner,
+            global_arguments=frozenset(program.spec.inputs),
+        )
+    except ValueError:
+        return False
+    return True
+
+
 def supports_chunked_frontier(program: FoldProgram) -> bool:
     """Return True if ``program`` can lower backward to a 2-stage chunked-frontier schedule."""
     if program.requires_prefix or program.map_finalize_map_vjp is None:
@@ -428,6 +468,22 @@ class PlanningProblem:
         return self._tilable_inner[1]
 
     @cached_property
+    def forward_chunked_frontier_inner_axes(self) -> tuple[str, ...]:
+        if not (
+            self.target.supports_chunked_frontier and self.target.tile_inner_axes
+        ):
+            return ()
+        return forward_chunked_frontier_inner_axes(self.program)
+
+    @cached_property
+    def supports_forward_chunked_frontier(self) -> bool:
+        return (
+            self.target.supports_chunked_frontier
+            and self.target.tile_inner_axes
+            and supports_forward_chunked_frontier(self.program)
+        )
+
+    @cached_property
     def supports_chunked_frontier(self) -> bool:
         return (
             self.target.supports_chunked_frontier
@@ -446,6 +502,7 @@ class PlanningProblem:
             from cutilereduce.ir.facts import (
                 analyze_region_facts,
                 build_chunked_frontier_plan,
+                build_forward_chunked_frontier_plan,
                 extract_chunked_frontier_subregions,
             )
 
@@ -456,12 +513,35 @@ class PlanningProblem:
                 else raw_region
             )
             outer_axes = (*self.program.spec.batch_axes, *self.program.spec.fold_axes)
-            globals_set = frozenset(
-                name for name, _ in region.arguments if not name.startswith("prefix.")
-            )
-            plan = build_chunked_frontier_plan(
-                region, outer_axes, tiled_inner, global_arguments=globals_set
-            )
+            if region_name == "map_fold":
+                combine_reg = (
+                    self.target.region_transform(self.program.execution_combine)
+                    if self.target.region_transform is not None
+                    else self.program.execution_combine
+                )
+                project_reg = (
+                    self.target.region_transform(self.program.project_output)
+                    if self.target.region_transform is not None
+                    else self.program.project_output
+                )
+                plan = build_forward_chunked_frontier_plan(
+                    region,
+                    combine_reg,
+                    project_reg,
+                    self.program.spec.batch_axes,
+                    self.program.spec.fold_axes,
+                    tiled_inner,
+                    global_arguments=frozenset(self.program.spec.inputs),
+                )
+            else:
+                globals_set = frozenset(
+                    name
+                    for name, _ in region.arguments
+                    if not name.startswith("prefix.")
+                )
+                plan = build_chunked_frontier_plan(
+                    region, outer_axes, tiled_inner, global_arguments=globals_set
+                )
             p1_region, s2_regions = extract_chunked_frontier_subregions(region, plan)
             analyzer = self.target.region_analyzer or analyze_region
             p1_cost = analyzer(p1_region)
@@ -514,10 +594,35 @@ class PlanningProblem:
             allowed |= {"backward_frontier"} | {
                 f"chunk.{a}" for a in (*self.program.spec.batch_axes, axis)
             }
+        if self.supports_forward_chunked_frontier:
+            allowed |= (
+                {"forward_frontier"}
+                | {f"forward_chunk.{a}" for a in (*self.program.spec.batch_axes, axis)}
+                | {f"tile.{a}" for a in self.forward_chunked_frontier_inner_axes}
+            )
         if set(p) - allowed:
             raise ValueError(f"unknown schedule parameters: {sorted(set(p) - allowed)}")
         if any(isinstance(v, (int, float)) and (v <= 0 or not math.isfinite(v)) for v in p.values()):
             raise ValueError("schedule parameters must be positive")
+        fwd_frontier = p.get("forward_frontier", 1)
+        if isinstance(fwd_frontier, int) and fwd_frontier not in (1, 2):
+            raise ValueError("forward_frontier must be 1 (single-kernel) or 2 (chunked-frontier)")
+        if fwd_frontier == 2:
+            if family != "online":
+                raise ValueError("forward_frontier=2 requires family='online'")
+            if p.get("fold_mode") == 1:
+                raise ValueError("forward_frontier=2 cannot be combined with FoldMode.FULL")
+        else:
+            if any(k.startswith("forward_chunk.") for k in p):
+                raise ValueError("forward_chunk.<axis> parameters require forward_frontier=2")
+            fwd_only_inner = set(self.forward_chunked_frontier_inner_axes) - set(
+                self.forward_tilable_inner_axes
+            )
+            for d in fwd_only_inner:
+                if f"tile.{d}" in p and (d not in self.sizes or p[f"tile.{d}"] != self.sizes[d]):
+                    raise ValueError(
+                        f"tiling free inner axis tile.{d} requires forward_frontier=2"
+                    )
         bwd_frontier = p.get("backward_frontier", 1)
         if isinstance(bwd_frontier, int) and bwd_frontier not in (1, 2):
             raise ValueError("backward_frontier must be 1 (single-kernel) or 2 (chunked-frontier)")
@@ -538,6 +643,18 @@ class PlanningProblem:
                     logical = name.split(".", 1)[1]
                     if logical in self.sizes and value > self.sizes[logical]:
                         raise ValueError("physical tile exceeds logical extent")
+        if fwd_frontier == 2:
+            for a in (*self.program.spec.batch_axes, axis):
+                cval = p.get(f"forward_chunk.{a}")
+                if isinstance(cval, int):
+                    if a in self.sizes and cval > self.sizes[a]:
+                        raise ValueError(f"forward_chunk.{a} exceeds logical extent")
+                    ft_val = p.get(f"tile.{a}")
+                    if isinstance(ft_val, int):
+                        if cval < ft_val:
+                            raise ValueError(f"forward_chunk.{a} must be at least tile.{a}")
+                        if (a not in self.sizes or cval < self.sizes[a]) and cval % ft_val != 0:
+                            raise ValueError(f"forward_chunk.{a} must be a multiple of tile.{a}")
         if bwd_frontier == 2:
             for a in (*self.program.spec.batch_axes, axis):
                 cval = p.get(f"chunk.{a}")
@@ -605,38 +722,62 @@ class PlanningProblem:
             for a in self.forward_tilable_inner_axes
             if f"tile.{a}" in p and p[f"tile.{a}"] != n[a]
         )
-        stages = [
-            MapFoldStage(
-                name="map_fold_online" if epilogue is not None else "map_fold",
-                region="map_fold" if mode is FoldMode.INTRA_TREE else "map_fold_combine",
-                batch_axes=batch_axes,
-                fold_axis=fold_axis,
-                mode=mode,
-                partitions=partitions,
-                partitioned=is_partitioned,
-                epilogue_region=epilogue,
-                save_carrier=(backward and not is_partitioned) or epilogue is None,
-                direction="forward",
-                inner_tiles=fwd_inner_tiles,
+        stages: list[Any] = []
+        if p.get("forward_frontier", 1) == 2:
+            outer_axes = (*self.program.spec.batch_axes, axis)
+            fwd_chunk_axes = tuple(
+                ScheduledAxis(
+                    a, sym.Min(n[a], p.get(f"forward_chunk.{a}", n[a])), n[a]
+                )
+                for a in outer_axes
             )
-        ]
-        if is_partitioned:
-            if self.program.requires_prefix and backward:
-                stages.append(ScanStage("scan_partials", "execution_combine", batch_axes, fold_axis, partitions, save_checkpoints=True))
-            else:
-                stages.append(FoldStage("combine_partials", "execution_combine", batch_axes, fold_axis, partitions))
-        if epilogue is None:
+            fwd_cf_inner_tiles = tuple(
+                (a, sym.Min(n[a], p.get(f"tile.{a}", n[a])))
+                for a in self.forward_chunked_frontier_inner_axes
+            )
             stages.append(
-                MapStage(
-                    name="project_output",
-                    region="project_output",
-                    axes=batch_axes,
+                ChunkedFrontierStage(
+                    name="map_fold",
+                    region="map_fold",
+                    chunk_axes=fwd_chunk_axes,
+                    outer_tiles=tuple((a, tiles[a]) for a in outer_axes),
+                    inner_tiles=fwd_cf_inner_tiles,
                     direction="forward",
-                    scope_name="project_owner",
-                    context_tiles=tuple((a, tiles[a]) for a in (*self.program.spec.batch_axes, axis)),
-                    reads_carrier=True,
                 )
             )
+        else:
+            stages.append(
+                MapFoldStage(
+                    name="map_fold_online" if epilogue is not None else "map_fold",
+                    region="map_fold" if mode is FoldMode.INTRA_TREE else "map_fold_combine",
+                    batch_axes=batch_axes,
+                    fold_axis=fold_axis,
+                    mode=mode,
+                    partitions=partitions,
+                    partitioned=is_partitioned,
+                    epilogue_region=epilogue,
+                    save_carrier=(backward and not is_partitioned) or epilogue is None,
+                    direction="forward",
+                    inner_tiles=fwd_inner_tiles,
+                )
+            )
+            if is_partitioned:
+                if self.program.requires_prefix and backward:
+                    stages.append(ScanStage("scan_partials", "execution_combine", batch_axes, fold_axis, partitions, save_checkpoints=True))
+                else:
+                    stages.append(FoldStage("combine_partials", "execution_combine", batch_axes, fold_axis, partitions))
+            if epilogue is None:
+                stages.append(
+                    MapStage(
+                        name="project_output",
+                        region="project_output",
+                        axes=batch_axes,
+                        direction="forward",
+                        scope_name="project_owner",
+                        context_tiles=tuple((a, tiles[a]) for a in (*self.program.spec.batch_axes, axis)),
+                        reads_carrier=True,
+                    )
+                )
         if backward:
             e_axes = tuple(
                 ScheduledAxis(
@@ -694,6 +835,13 @@ class PlanningProblem:
         p = dict(candidate.parameters)
         if p.get("partition_count") == 1 and not candidate.family.startswith("partial"):
             p.pop("partition_count")
+        if p.get("forward_frontier") == 1:
+            p.pop("forward_frontier")
+        is_fwd_chunked = p.get("forward_frontier") == 2
+        if is_fwd_chunked:
+            for axis in (*self.program.spec.batch_axes, *self.program.spec.fold_axes):
+                if axis in self.sizes and p.get(f"forward_chunk.{axis}") == self.sizes[axis]:
+                    p.pop(f"forward_chunk.{axis}", None)
         if p.get("backward_frontier") == 1:
             p.pop("backward_frontier")
         is_chunked = p.get("backward_frontier") == 2
@@ -708,8 +856,9 @@ class PlanningProblem:
                 if p.get(f"{prefix}.{axis}") == p.get(f"tile.{axis}"):
                     p.pop(f"{prefix}.{axis}", None)
         fwd_inner = self.forward_tilable_inner_axes
+        fwd_cf_inner = self.forward_chunked_frontier_inner_axes
         bwd_inner = self.backward_tilable_inner_axes
-        for axis in fwd_inner:
+        for axis in dict.fromkeys((*fwd_inner, *fwd_cf_inner)):
             if axis in self.sizes and p.get(f"tile.{axis}") == self.sizes[axis]:
                 p.pop(f"tile.{axis}", None)
         for axis in bwd_inner:
@@ -823,6 +972,8 @@ class PlanningProblem:
             raise ValueError("parameter domains must contain positive integers")
         axes = (*self.program.spec.batch_axes, *self.program.spec.fold_axes)
         fwd_inner = self.forward_tilable_inner_axes
+        fwd_cf_inner = self.forward_chunked_frontier_inner_axes
+        fwd_cf_only_inner = tuple(a for a in fwd_cf_inner if a not in fwd_inner)
         bwd_inner = self.backward_tilable_inner_axes
         fwd_axes = (*axes, *fwd_inner)
         bwd_axes = (*axes, *bwd_inner)
@@ -850,8 +1001,38 @@ class PlanningProblem:
                            | set(self.target.extra_parameter_domains))
         if self.supports_chunked_frontier:
             allowed_domains |= {"backward_frontier"} | {f"chunk.{a}" for a in axes}
+        if self.supports_forward_chunked_frontier:
+            allowed_domains |= (
+                {"forward_frontier"}
+                | {f"forward_chunk.{a}" for a in axes}
+                | {f"tile.{a}" for a in fwd_cf_only_inner}
+            )
         if set(parameter_domains) - allowed_domains:
             raise ValueError(f"unknown parameter domains: {sorted(set(parameter_domains) - allowed_domains)}")
+        explicit_fwd_frontier = parameter_domains.pop("forward_frontier", None)
+        explicit_fwd_chunks = {
+            a: parameter_domains.pop(f"forward_chunk.{a}")
+            for a in axes
+            if f"forward_chunk.{a}" in parameter_domains
+        }
+        explicit_fwd_cf_tiles = {
+            a: parameter_domains.pop(f"tile.{a}")
+            for a in fwd_cf_only_inner
+            if f"tile.{a}" in parameter_domains
+        }
+        if self.supports_forward_chunked_frontier:
+            if explicit_fwd_frontier is not None:
+                fwd_frontier_modes = tuple(explicit_fwd_frontier)
+            elif explicit_fwd_chunks or explicit_fwd_cf_tiles:
+                fwd_frontier_modes = (2,)
+            elif not backward:
+                fwd_frontier_modes = (1, 2)
+            else:
+                fwd_frontier_modes = (1,)
+        else:
+            fwd_frontier_modes = (
+                tuple(explicit_fwd_frontier) if explicit_fwd_frontier is not None else (1,)
+            )
         explicit_frontier = parameter_domains.pop("backward_frontier", None)
         explicit_chunks = {
             a: parameter_domains.pop(f"chunk.{a}")
@@ -877,6 +1058,37 @@ class PlanningProblem:
                 free_chunk_axes = set(cf_plan.stage2_groups[0].grid_outer_axes)
                 for grp in cf_plan.stage2_groups[1:]:
                     free_chunk_axes &= set(grp.grid_outer_axes)
+        fwd_batch_set = set(self.program.spec.batch_axes)
+
+        def default_fwd_chunk_domain(axis: str, t_val: int) -> tuple[int, ...]:
+            size = self.sizes[axis]
+            if axis in explicit_fwd_chunks:
+                return tuple(
+                    c
+                    for c in explicit_fwd_chunks[axis]
+                    if t_val <= c <= size and (c == size or c % t_val == 0)
+                )
+            if axis in fwd_batch_set and size <= 32:
+                return tuple(sorted({min(t_val, size), size}))
+            cands: list[int] = []
+            if axis in fwd_batch_set and t_val < size:
+                cands.append(t_val)
+            c = max(t_val, 128)
+            if c % t_val != 0:
+                c = ((c + t_val - 1) // t_val) * t_val
+            while c < size:
+                cands.append(c)
+                c *= 2
+            if len(cands) > 3:
+                step = max(1, len(cands) // 3)
+                cands = cands[::step][:3]
+            cands.append(size)
+            return tuple(sorted(set(cands)))
+
+        fwd_cf_inner_grids = [
+            explicit_fwd_cf_tiles.get(a, self._default_inner_tile_domain(a))
+            for a in fwd_cf_only_inner
+        ]
 
         def default_chunk_domain(axis: str, bt_val: int) -> tuple[int, ...]:
             size = self.sizes[axis]
@@ -961,66 +1173,157 @@ class PlanningProblem:
                     partitions = (1,)
                 loops = (axes[-1],) if self.program.requires_prefix or not backward else axes
                 for partition in partitions:
-                    for fmode in frontier_modes:
-                        if fmode == 2:
-                            chunk_grids = [
-                                default_chunk_domain(
-                                    a, params.get(f"backward_tile.{a}", params[f"tile.{a}"])
-                                )
+                    for fwd_fmode in fwd_frontier_modes:
+                        if fwd_fmode == 2:
+                            if plan.name != "online":
+                                continue
+                            fwd_chunk_grids = [
+                                default_fwd_chunk_domain(a, params[f"tile.{a}"])
                                 for a in axes
                             ]
-                            if any(not g for g in chunk_grids):
+                            if any(not g for g in fwd_chunk_grids) or any(
+                                not g for g in fwd_cf_inner_grids
+                            ):
                                 continue
-                            extra_keys = tuple(parameter_domains)
-                            for extra_values in cartesian_product(*parameter_domains.values()):
-                                overrides = dict(zip(extra_keys, extra_values, strict=True))
-                                for chunk_vals in cartesian_product(*chunk_grids):
-                                    c_overrides = {
-                                        "backward_frontier": 2,
-                                        **{
-                                            f"chunk.{a}": cv
-                                            for a, cv in zip(axes, chunk_vals, strict=True)
-                                        },
-                                    }
-                                    candidate = self.canonical_candidate(
-                                        ScheduleCandidate(
-                                            plan.name,
-                                            tuple(
-                                                sorted(
-                                                    (
-                                                        params
-                                                        | {"partition_count": partition}
-                                                        | overrides
-                                                        | c_overrides
-                                                    ).items()
-                                                )
-                                            ),
-                                            backward,
-                                            axes[-1],
+                            fwd_variant_list = [
+                                {
+                                    "forward_frontier": 2,
+                                    **{
+                                        f"tile.{a}": iv
+                                        for a, iv in zip(
+                                            fwd_cf_only_inner, inner_vals, strict=True
                                         )
-                                    )
-                                    if candidate.key in seen:
+                                    },
+                                    **{
+                                        f"forward_chunk.{a}": cv
+                                        for a, cv in zip(axes, chunk_vals, strict=True)
+                                    },
+                                }
+                                for inner_vals in cartesian_product(*fwd_cf_inner_grids)
+                                for chunk_vals in cartesian_product(*fwd_chunk_grids)
+                            ]
+                        else:
+                            fwd_variant_list = [{}]
+                        for fwd_overrides in fwd_variant_list:
+                            for fmode in frontier_modes:
+                                if fmode == 2:
+                                    chunk_grids = [
+                                        default_chunk_domain(
+                                            a,
+                                            params.get(
+                                                f"backward_tile.{a}", params[f"tile.{a}"]
+                                            ),
+                                        )
+                                        for a in axes
+                                    ]
+                                    if any(not g for g in chunk_grids):
                                         continue
-                                    seen.add(candidate.key)
-                                    if count >= max_candidates:
-                                        return
-                                    count += 1
-                                    yield candidate
-                            continue
-                        for loop in loops:
-                            extra_domains = parameter_domains | ({"loop_programs": (1, min(self.target.workers, self.sizes[loop]))}
-                                                                  if backward and not self.program.requires_prefix and "loop_programs" not in parameter_domains else {})
-                            keys = tuple(extra_domains)
-                            for extra_values in cartesian_product(*extra_domains.values()):
-                                overrides = dict(zip(keys, extra_values, strict=True))
-                                candidate = ScheduleCandidate(plan.name, tuple(sorted((params | {"partition_count": partition} | overrides).items())), backward, loop)
-                                if candidate.key in seen:
+                                    extra_keys = tuple(parameter_domains)
+                                    for extra_values in cartesian_product(
+                                        *parameter_domains.values()
+                                    ):
+                                        overrides = dict(
+                                            zip(extra_keys, extra_values, strict=True)
+                                        )
+                                        if (
+                                            fwd_fmode == 2
+                                            and overrides.get("fold_mode") == 1
+                                        ):
+                                            continue
+                                        for chunk_vals in cartesian_product(
+                                            *chunk_grids
+                                        ):
+                                            c_overrides = {
+                                                "backward_frontier": 2,
+                                                **{
+                                                    f"chunk.{a}": cv
+                                                    for a, cv in zip(
+                                                        axes, chunk_vals, strict=True
+                                                    )
+                                                },
+                                            }
+                                            candidate = self.canonical_candidate(
+                                                ScheduleCandidate(
+                                                    plan.name,
+                                                    tuple(
+                                                        sorted(
+                                                            (
+                                                                params
+                                                                | {
+                                                                    "partition_count": partition
+                                                                }
+                                                                | overrides
+                                                                | fwd_overrides
+                                                                | c_overrides
+                                                            ).items()
+                                                        )
+                                                    ),
+                                                    backward,
+                                                    axes[-1],
+                                                )
+                                            )
+                                            if candidate.key in seen:
+                                                continue
+                                            seen.add(candidate.key)
+                                            if count >= max_candidates:
+                                                return
+                                            count += 1
+                                            yield candidate
                                     continue
-                                seen.add(candidate.key)
-                                if count >= max_candidates:
-                                    return
-                                count += 1
-                                yield candidate
+                                for loop in loops:
+                                    extra_domains = parameter_domains | (
+                                        {
+                                            "loop_programs": (
+                                                1,
+                                                min(
+                                                    self.target.workers,
+                                                    self.sizes[loop],
+                                                ),
+                                            )
+                                        }
+                                        if backward
+                                        and not self.program.requires_prefix
+                                        and "loop_programs" not in parameter_domains
+                                        else {}
+                                    )
+                                    keys = tuple(extra_domains)
+                                    for extra_values in cartesian_product(
+                                        *extra_domains.values()
+                                    ):
+                                        overrides = dict(
+                                            zip(keys, extra_values, strict=True)
+                                        )
+                                        if (
+                                            fwd_fmode == 2
+                                            and overrides.get("fold_mode") == 1
+                                        ):
+                                            continue
+                                        candidate = self.canonical_candidate(
+                                            ScheduleCandidate(
+                                                plan.name,
+                                                tuple(
+                                                    sorted(
+                                                        (
+                                                            params
+                                                            | {
+                                                                "partition_count": partition
+                                                            }
+                                                            | overrides
+                                                            | fwd_overrides
+                                                        ).items()
+                                                    )
+                                                ),
+                                                backward,
+                                                loop,
+                                            )
+                                        )
+                                        if candidate.key in seen:
+                                            continue
+                                        seen.add(candidate.key)
+                                        if count >= max_candidates:
+                                            return
+                                        count += 1
+                                        yield candidate
 
     @cached_property
     def _prepared_batches(self):

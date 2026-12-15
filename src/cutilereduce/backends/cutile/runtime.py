@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import importlib.util
 import itertools
@@ -48,6 +48,17 @@ class CompiledCuTileFold:
     backward_schedule: SpecializedSchedule | None
     backward_module: Any
     source_directory: tempfile.TemporaryDirectory
+    _scratch_cache: dict[tuple[Any, ...], Any] = field(default_factory=dict, repr=False)
+
+    def _cached_empty(self, key: tuple[Any, ...], shape: tuple[int, ...], dtype, device):
+        import torch
+
+        full_key = (key, shape, dtype, device)
+        tensor = self._scratch_cache.get(full_key)
+        if tensor is None:
+            tensor = torch.empty(shape, dtype=dtype, device=device)
+            self._scratch_cache[full_key] = tensor
+        return tensor
 
     def _allocate(self, region, items, device, *, zero=False, dtype_overrides=None):
         import torch
@@ -67,6 +78,256 @@ class CompiledCuTileFold:
         grid = math.prod(p.programs for p in stage.grid_partitions)
         ct.launch(stream, (grid, 1, 1), getattr(module, stage.name), arguments)
 
+    def _forward_chunked_frontier(self, values, outputs, saved_carrier, device, stream):
+        import cuda.tile as ct
+        import torch
+
+        plan = self.forward_schedule.implementation
+        stage1 = plan.stages[0]
+        stage2_stages = plan.stages[1:]
+        s1_attrs = dict(stage1.epilogue[0].attributes)
+        chunks = dict(s1_attrs["chunks"])
+        scalar_names = tuple(s1_attrs["scalar_carriers"])
+        batch_axes = self.problem.spec.batch_axes
+        fold_axis = self.problem.spec.fold_axes[0]
+        outer_axes = (*batch_axes, fold_axis)
+        tiles = {p.axis: p.tile for p in stage1.effective_partitions}
+        chunked_axes = tuple(a for a in outer_axes if chunks[a] < self.sizes[a])
+        batch_chunked = tuple(a for a in batch_axes if chunks[a] < self.sizes[a])
+        is_chunked_r = chunks[fold_axis] < self.sizes[fold_axis]
+        save_execution = bool(saved_carrier)
+
+        frontier_buf = next(b for b in plan.buffers if b.name == "frontier_chunk")
+        frontier_tensors: dict[int, Any] = {}
+        frontier_ordered: list[Any] = []
+        for fname, sig in frontier_buf.signatures:
+            fid = int(fname.split(".", 1)[1])
+            padded_shape = tuple(
+                math.ceil(chunks[a] / tiles[a]) * tiles[a]
+                if a in chunks
+                else self.sizes[a]
+                for a in sig.axes
+            )
+            tensor = self._cached_empty(
+                ("fwd_frontier", fid),
+                padded_shape,
+                getattr(torch, sig.dtype),
+                device,
+            )
+            frontier_tensors[fid] = tensor
+            frontier_ordered.append(tensor)
+
+        scalar_chunk_ordered: list[Any] = []
+        scalar_buf = next((b for b in plan.buffers if b.name == "scalar_chunk"), None)
+        if scalar_buf is not None:
+            r_chunk_tiles = math.ceil(chunks[fold_axis] / tiles[fold_axis])
+            for s_idx, (_, sig) in enumerate(scalar_buf.signatures):
+                padded_shape = (
+                    r_chunk_tiles,
+                    *(
+                        math.ceil(chunks[a] / tiles[a]) * tiles[a]
+                        if a in chunks
+                        else self.sizes[a]
+                        for a in sig.axes
+                    ),
+                )
+                scalar_chunk_ordered.append(
+                    self._cached_empty(
+                        ("fwd_scalar_chunk", s_idx),
+                        padded_shape,
+                        getattr(torch, sig.dtype),
+                        device,
+                    )
+                )
+
+        map_fold_res = dict(self.problem.map_fold.results)
+        carrier_inner_map: dict[str, Any] = {}
+        scalar_buf_a: list[Any] = []
+        scalar_buf_b: list[Any] = []
+        if is_chunked_r:
+            for cname in scalar_names:
+                cnode = self.problem.map_fold.nodes[map_fold_res[cname]]
+                cshape = tuple(self.sizes[a] for a in cnode.axes)
+                cdtype = getattr(torch, cnode.dtype)
+                scalar_buf_a.append(torch.empty(cshape, dtype=cdtype, device=device))
+                scalar_buf_b.append(torch.empty(cshape, dtype=cdtype, device=device))
+            for s2 in stage2_stages:
+                for cname in dict(s2.epilogue[0].attributes)["carriers"]:
+                    if save_execution:
+                        carrier_inner_map[cname] = saved_carrier[cname]
+                    else:
+                        cnode = self.problem.map_fold.nodes[map_fold_res[cname]]
+                        carrier_inner_map[cname] = torch.empty(
+                            tuple(self.sizes[a] for a in cnode.axes),
+                            dtype=getattr(torch, cnode.dtype),
+                            device=device,
+                        )
+
+        s1_kernel = getattr(self.forward_module, stage1.name)
+        s1_base_args = (
+            tuple(values[b.name] for b in stage1.bindings)
+            + tuple(frontier_ordered)
+            + tuple(scalar_chunk_ordered)
+        )
+
+        s2_prepared = []
+        for g_idx, s2 in enumerate(stage2_stages):
+            attrs = dict(s2.epilogue[0].attributes)
+            grid_outer = tuple(attrs["grid_outer"])
+            grid_inner = tuple(attrs["grid_inner"])
+            inner_grid_prod = math.prod(
+                math.ceil(self.sizes[d] / tiles[d]) for d in grid_inner
+            )
+            fids = tuple(attrs["frontier_ids"])
+            inner_names = tuple(attrs["carriers"])
+            group_proj = (
+                *tuple(attrs["project_results"]),
+                *tuple(attrs["scalar_project_results"]),
+            )
+            writes_scalar = (g_idx == 0) and bool(scalar_names)
+            base_in = (
+                tuple(frontier_tensors[fid] for fid in fids)
+                + tuple(scalar_chunk_ordered)
+                + tuple(values[b.name] for b in s2.bindings)
+            )
+            if not is_chunked_r:
+                extra = tuple(outputs[p] for p in group_proj)
+                if save_execution:
+                    if writes_scalar:
+                        extra += tuple(saved_carrier[c] for c in scalar_names)
+                    extra += tuple(saved_carrier[c] for c in inner_names)
+                kernels = (getattr(self.forward_module, s2.name), None, None)
+                s2_prepared.append(
+                    (
+                        grid_outer,
+                        inner_grid_prod,
+                        writes_scalar,
+                        base_in,
+                        extra,
+                        inner_names,
+                        group_proj,
+                        kernels,
+                    )
+                )
+            else:
+                kernels = (
+                    getattr(self.forward_module, f"{s2.name}_first"),
+                    getattr(self.forward_module, f"{s2.name}_mid"),
+                    getattr(self.forward_module, f"{s2.name}_last"),
+                )
+                s2_prepared.append(
+                    (
+                        grid_outer,
+                        inner_grid_prod,
+                        writes_scalar,
+                        base_in,
+                        (),
+                        inner_names,
+                        group_proj,
+                        kernels,
+                    )
+                )
+
+        unchunked_counts = {
+            a: math.ceil(self.sizes[a] / tiles[a])
+            for a in outer_axes
+            if a not in chunked_axes
+        }
+        batch_starts_iter = itertools.product(
+            *(range(0, self.sizes[a], chunks[a]) for a in batch_chunked)
+        )
+        r_starts = (
+            tuple(range(0, self.sizes[fold_axis], chunks[fold_axis]))
+            if is_chunked_r
+            else (0,)
+        )
+        num_r_chunks = len(r_starts)
+
+        for b_starts in batch_starts_iter:
+            b_start_map = dict(zip(batch_chunked, b_starts, strict=True))
+            scalar_prev = scalar_buf_a
+            scalar_curr = scalar_buf_b
+            for r_idx, r_start in enumerate(r_starts):
+                start_map = dict(b_start_map)
+                if is_chunked_r:
+                    start_map[fold_axis] = r_start
+                tile_counts = dict(unchunked_counts)
+                scalar_args: list[int] = []
+                for a in chunked_axes:
+                    c_start = start_map[a]
+                    c_len = min(chunks[a], self.sizes[a] - c_start)
+                    t_off = c_start // tiles[a]
+                    t_cnt = math.ceil(c_len / tiles[a])
+                    tile_counts[a] = t_cnt
+                    scalar_args.extend((t_off, t_cnt))
+                scalar_tuple = tuple(scalar_args)
+
+                grid1 = math.prod(tile_counts[a] for a in outer_axes)
+                ct.launch(stream, (grid1, 1, 1), s1_kernel, s1_base_args + scalar_tuple)
+
+                is_first = r_idx == 0
+                is_last = r_idx == num_r_chunks - 1
+                for (
+                    grid_outer,
+                    inner_grid_prod,
+                    writes_scalar,
+                    base_in,
+                    direct_extra,
+                    inner_names,
+                    group_proj,
+                    kernels,
+                ) in s2_prepared:
+                    grid2 = (
+                        math.prod(tile_counts[a] for a in grid_outer) * inner_grid_prod
+                    )
+                    if not is_chunked_r:
+                        ct.launch(
+                            stream,
+                            (grid2, 1, 1),
+                            kernels[0],
+                            base_in + direct_extra + scalar_tuple,
+                        )
+                    elif is_first:
+                        extra = tuple(carrier_inner_map[c] for c in inner_names)
+                        if writes_scalar:
+                            extra += tuple(scalar_curr)
+                        ct.launch(
+                            stream,
+                            (grid2, 1, 1),
+                            kernels[0],
+                            base_in + extra + scalar_tuple,
+                        )
+                    elif is_last:
+                        extra = (
+                            tuple(carrier_inner_map[c] for c in inner_names)
+                            + tuple(scalar_prev)
+                            + tuple(outputs[p] for p in group_proj)
+                        )
+                        if save_execution and writes_scalar:
+                            extra += tuple(saved_carrier[c] for c in scalar_names)
+                        ct.launch(
+                            stream,
+                            (grid2, 1, 1),
+                            kernels[2],
+                            base_in + extra + scalar_tuple,
+                        )
+                    else:
+                        extra = tuple(carrier_inner_map[c] for c in inner_names) + tuple(
+                            scalar_prev
+                        )
+                        if writes_scalar:
+                            extra += tuple(scalar_curr)
+                        ct.launch(
+                            stream,
+                            (grid2, 1, 1),
+                            kernels[1],
+                            base_in + extra + scalar_tuple,
+                        )
+                if is_chunked_r:
+                    scalar_prev, scalar_curr = scalar_curr, scalar_prev
+
+        return tuple(outputs.values()), saved_carrier
+
     def forward_values(self, inputs):
         import torch
         if len(inputs) != len(self.problem.spec.inputs):
@@ -85,6 +346,13 @@ class CompiledCuTileFold:
         stages = self.forward_schedule.implementation.stages
         values = dict(zip(self.problem.spec.inputs, inputs, strict=True))
         stream = torch.cuda.current_stream(device)
+        if any(
+            b.name == "frontier_chunk"
+            for b in self.forward_schedule.implementation.buffers
+        ):
+            return self._forward_chunked_frontier(
+                values, outputs, saved_carrier, device, stream
+            )
         if len(stages) == 1:
             stage = stages[0]
             args = tuple(values[b.name] for b in stage.bindings) + tuple(outputs.values()) + tuple(saved_carrier.values())
@@ -195,10 +463,11 @@ class CompiledCuTileFold:
                 else self.sizes[a]
                 for a in sig.axes
             )
-            tensor = torch.empty(
+            tensor = self._cached_empty(
+                ("bwd_frontier", fid),
                 padded_shape,
-                dtype=getattr(torch, sig.dtype),
-                device=device,
+                getattr(torch, sig.dtype),
+                device,
             )
             frontier_tensors[fid] = tensor
             frontier_ordered.append(tensor)
@@ -440,11 +709,25 @@ def realize_cutile_candidate(problem, candidate):
     space = build_schedule_space(problem.program)
     template = next(plan for plan in space.forward if plan.name == candidate.family)
     tiles = {a: p[f"tile.{a}"] for a in (*problem.program.spec.batch_axes, *problem.program.spec.fold_axes)}
-    for a in problem.forward_tilable_inner_axes:
+    fwd_frontier = p.get("forward_frontier", 1)
+    fwd_inner_pool = (
+        problem.forward_chunked_frontier_inner_axes
+        if fwd_frontier == 2
+        else problem.forward_tilable_inner_axes
+    )
+    for a in fwd_inner_pool:
         if f"tile.{a}" in p:
             tiles[a] = p[f"tile.{a}"]
     partition_count = p.get("partition_count", 1)
     fold_mode = FoldMode.FULL if p.get("fold_mode") == 1 else None
+    fwd_chunks = (
+        {
+            a: p.get(f"forward_chunk.{a}", sizes[a])
+            for a in (*problem.program.spec.batch_axes, *problem.program.spec.fold_axes)
+        }
+        if fwd_frontier == 2
+        else None
+    )
     forward = specialize_cutile_schedule(
         problem.program,
         template,
@@ -452,6 +735,8 @@ def realize_cutile_candidate(problem, candidate):
         tiles=tiles,
         partition_count=partition_count,
         mode=fold_mode,
+        forward_frontier=fwd_frontier,
+        chunks=fwd_chunks,
     )
     backward = None
     if candidate.backward:
@@ -459,7 +744,7 @@ def realize_cutile_candidate(problem, candidate):
         for a in problem.backward_tilable_inner_axes:
             if f"backward_tile.{a}" in p:
                 btiles[a] = p[f"backward_tile.{a}"]
-            elif a in tiles:
+            elif a in problem.forward_tilable_inner_axes and a in tiles:
                 btiles[a] = tiles[a]
         loop_programs = (
             partition_count

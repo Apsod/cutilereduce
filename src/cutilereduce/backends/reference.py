@@ -1025,6 +1025,136 @@ def _execute_primitive_stages(
                             gradients[in_name][g_idx] = contrib
                         else:
                             gradients[in_name][g_idx] += contrib
+        elif isinstance(stage, ChunkedFrontierStage) and stage.direction == "forward":
+            from cutilereduce.ir.facts import (
+                build_forward_chunked_frontier_plan,
+                extract_chunked_frontier_subregions,
+            )
+
+            batch_axes = problem.spec.batch_axes
+            fold_axes = problem.spec.fold_axes
+            fold_axis = fold_axes[0]
+            tiled_inner = tuple(a for a, _ in stage.inner_tiles)
+            outer_tiles_map = dict(stage.outer_tiles)
+            cf_plan = build_forward_chunked_frontier_plan(
+                problem.map_fold,
+                problem.execution_combine,
+                problem.project_output,
+                batch_axes,
+                fold_axes,
+                tiled_inner,
+                global_arguments=frozenset(problem.spec.inputs),
+            )
+            p1_region, s2_regions = extract_chunked_frontier_subregions(
+                problem.map_fold, cf_plan
+            )
+            frontier_by_id = cf_plan.frontier_by_id()
+
+            carrier = {
+                name: torch.empty(
+                    tuple(sizes[a] for a in c_node.axes),
+                    dtype=dtypes[c_node.dtype],
+                    device=device,
+                )
+                for name, c_node in carrier_nodes.items()
+            }
+
+            batch_chunk_axes = tuple(
+                ax for ax in stage.chunk_axes if ax.axis in batch_axes
+            )
+            fold_chunk_axis = next(
+                ax for ax in stage.chunk_axes if ax.axis == fold_axis
+            )
+            r_tile_size = int(outer_tiles_map[fold_axis])
+
+            def _gather_fwd_args(region_obj, locs, frontier_tensors=None):
+                gathered: dict[str, Any] = {}
+                for arg_name, nid in region_obj.arguments:
+                    arg_axes = region_obj.nodes[nid].axes
+                    if frontier_tensors is not None and arg_name in frontier_tensors:
+                        gathered[arg_name] = frontier_tensors[arg_name]
+                    else:
+                        src = slice_tensor(
+                            inputs[arg_name],
+                            problem.spec.inputs[arg_name].axes,
+                            locs,
+                        )
+                        gathered[arg_name] = _align(
+                            src, problem.spec.inputs[arg_name].axes, arg_axes
+                        )
+                return gathered
+
+            batch_chunk_ranges = tuple(_ranges(ax) for ax in batch_chunk_axes)
+            fold_chunk_ranges = _ranges(fold_chunk_axis)
+            for b_spans in itertools.product(*batch_chunk_ranges):
+                b_loc = {
+                    ax.axis: span
+                    for ax, span in zip(batch_chunk_axes, b_spans, strict=True)
+                }
+                b_sizes = sizes | {a: sz for a, (_, sz) in b_loc.items()}
+                state = expanded_identity(b_sizes)
+                for r_cstart, r_clen in fold_chunk_ranges:
+                    for r_start in range(r_cstart, r_cstart + r_clen, r_tile_size):
+                        r_len = min(r_tile_size, r_cstart + r_clen - r_start)
+                        tile_loc = b_loc | {fold_axis: (r_start, r_len)}
+                        tile_sizes = b_sizes | {fold_axis: r_len}
+                        tile_origins = {a: s for a, (s, _) in tile_loc.items()}
+
+                        p1_args = _gather_fwd_args(p1_region, tile_loc)
+                        p1_out = _execute_region(
+                            p1_region,
+                            p1_args,
+                            axis_origins=tile_origins,
+                            axis_sizes=tile_sizes,
+                        )
+                        frontier_tensors: dict[str, Any] = {}
+                        tile_carrier: dict[str, Any] = {}
+                        for res_name, val in p1_out.items():
+                            if res_name.startswith("frontier."):
+                                fid = int(res_name.split(".", 1)[1])
+                                fv = frontier_by_id[fid]
+                                frontier_tensors[res_name] = val.to(
+                                    dtypes[fv.storage_dtype]
+                                )
+                            elif res_name in carrier_nodes:
+                                p1_axes = p1_region.nodes[
+                                    dict(p1_region.results)[res_name]
+                                ].axes
+                                tile_carrier[res_name] = _align(
+                                    val, p1_axes, carrier_nodes[res_name].axes
+                                )
+
+                        for group in cf_plan.stage2_groups:
+                            s2_reg = s2_regions[group.name]
+                            s2_args = _gather_fwd_args(
+                                s2_reg, tile_loc, frontier_tensors
+                            )
+                            s2_out = _execute_region(
+                                s2_reg,
+                                s2_args,
+                                axis_origins=tile_origins,
+                                axis_sizes=tile_sizes,
+                            )
+                            s2_res_map = dict(s2_reg.results)
+                            for res_name, val in s2_out.items():
+                                if res_name in carrier_nodes:
+                                    s2_axes = s2_reg.nodes[s2_res_map[res_name]].axes
+                                    tile_carrier[res_name] = _align(
+                                        val, s2_axes, carrier_nodes[res_name].axes
+                                    )
+
+                        state = combine_carriers(state, tile_carrier, b_sizes)
+
+                for k, val in state.items():
+                    c_idx = tuple(
+                        slice(b_loc[a][0], sum(b_loc[a]))
+                        if a in b_loc
+                        else slice(None)
+                        for a in carrier_nodes[k].axes
+                    )
+                    carrier[k][c_idx] = val
+
+                project_owner_tile(state, b_loc, b_sizes, outputs)
         elif isinstance(stage, ChunkedFrontierStage) and stage.direction == "backward":
             from cutilereduce.ir.facts import (
                 build_chunked_frontier_plan,

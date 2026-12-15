@@ -615,3 +615,316 @@ def test_gpu_chunked_frontier_attention_matmul_correctness():
     torch.testing.assert_close(q.grad.float(), q_ref.grad, rtol=3e-2, atol=3e-2)
     torch.testing.assert_close(k.grad.float(), k_ref.grad, rtol=3e-2, atol=3e-2)
     torch.testing.assert_close(v.grad.float(), v_ref.grad, rtol=3e-2, atol=3e-2)
+
+
+def _attention_matmul_bf16_op():
+    from cutilereduce import FoldSpec, LogWeightedSum, PrecisionPolicy, TensorSpec, fold
+    from cutilereduce.algebra.lws import LWSFactor
+    from cutilereduce.ir import cast, contract
+
+    spec = FoldSpec(
+        {
+            "query": TensorSpec(("l", "k", "dq"), "bfloat16"),
+            "key": TensorSpec(("r", "k", "dq"), "bfloat16"),
+            "value": TensorSpec(("k", "dv"), "bfloat16"),
+        },
+        batch_axes=("l", "r"),
+        fold_axes=("k",),
+    )
+
+    @fold(
+        spec=spec,
+        algebra=LogWeightedSum(("dv",)),
+        read=lambda s: s.value,
+        precision=PrecisionPolicy(
+            matmul_operand_dtype="bfloat16",
+            matmul_accumulator_dtype="float32",
+            allow_matmul_rounding=True,
+        ),
+    )
+    def op(inputs):
+        return LWSFactor(
+            log_weight=contract(inputs["query"], inputs["key"], over=("dq",), dtype="float32"),
+            value=cast(inputs["value"], "float32"),
+        )
+
+    return op
+
+
+def test_forward_chunked_frontier_ir_decomposition():
+    from cutilereduce.ir import build_forward_chunked_frontier_plan
+    from cutilereduce.planning.analysis import (
+        forward_chunked_frontier_inner_axes,
+        supports_forward_chunked_frontier,
+    )
+
+    xe = _xentropy_bf16_op().lower()
+    assert not supports_forward_chunked_frontier(xe)
+    assert forward_chunked_frontier_inner_axes(xe) == ()
+
+    for causal in (False, True):
+        attn = _attention_bf16_op(causal=causal, dqk=128).lower()
+        assert supports_forward_chunked_frontier(attn)
+        assert forward_chunked_frontier_inner_axes(attn) == ("dqk", "dv")
+        plan = build_forward_chunked_frontier_plan(
+            attn.map_fold,
+            attn.execution_combine,
+            attn.project_output,
+            attn.spec.batch_axes,
+            attn.spec.fold_axes,
+            ("dqk", "dv"),
+            global_arguments=frozenset(attn.spec.inputs),
+        )
+        assert plan.direction == "forward"
+        assert len(plan.frontier_values) == 1
+        fv = plan.frontier_values[0]
+        assert set(fv.axes) == {"h", "l", "r"}
+        assert fv.ir_dtype == "float32"
+        assert fv.storage_dtype == "bfloat16"
+        assert {name for name, _ in plan.stage1_results} == {
+            "execution.maximum",
+            "execution.normalizer",
+        }
+        assert len(plan.stage2_groups) == 1
+        grp = plan.stage2_groups[0]
+        assert grp.grid_outer_axes == ("h", "l")
+        assert grp.grid_inner_axes == ("dv",)
+        assert grp.k_outer_axes == ("r",)
+        assert plan.project_results_by_group == (("value",),)
+        assert plan.scalar_project_results == ()
+
+    am = _attention_matmul_bf16_op().lower()
+    assert supports_forward_chunked_frontier(am)
+    assert forward_chunked_frontier_inner_axes(am) == ("dq", "dv")
+
+
+@pytest.mark.parametrize(
+    ("causal", "sizes", "chunks", "tiles"),
+    [
+        (False, {"h": 2, "l": 64, "r": 64, "dqk": 64, "dv": 128}, {"h": 1, "l": 32, "r": 64}, {"h": 1, "l": 16, "r": 16, "dqk": 64, "dv": 64}),
+        (False, {"h": 2, "l": 64, "r": 64, "dqk": 64, "dv": 128}, {"h": 1, "l": 32, "r": 32}, {"h": 1, "l": 16, "r": 16, "dqk": 32, "dv": 64}),
+        (True, {"h": 2, "l": 64, "r": 64, "dqk": 64, "dv": 128}, {"h": 2, "l": 32, "r": 16}, {"h": 1, "l": 16, "r": 16, "dqk": 64, "dv": 64}),
+        (True, {"h": 2, "l": 50, "r": 70, "dqk": 48, "dv": 80}, {"h": 1, "l": 32, "r": 32}, {"h": 1, "l": 16, "r": 16, "dqk": 32, "dv": 32}),
+    ],
+)
+def test_reference_interpreter_forward_chunked_frontier(causal, sizes, chunks, tiles):
+    op = _attention_bf16_op(causal=causal, dqk=sizes["dqk"])
+    prog = op.lower()
+    outer = ("h", "l", "r")
+    plan = PrimitivePlan(
+        stages=(
+            ChunkedFrontierStage(
+                name="map_fold",
+                region="map_fold",
+                chunk_axes=tuple(ScheduledAxis(a, chunks[a], sizes[a]) for a in outer),
+                outer_tiles=tuple((a, tiles[a]) for a in outer),
+                inner_tiles=(("dqk", tiles["dqk"]), ("dv", tiles["dv"])),
+                direction="forward",
+            ),
+            MapStage(
+                "embed_output_vjp",
+                "embed_output_vjp",
+                (ScheduledAxis("h", 1, sizes["h"]), ScheduledAxis("l", 16, sizes["l"])),
+                direction="backward",
+            ),
+            ChunkedFrontierStage(
+                name="map_finalize_map_vjp",
+                region="map_finalize_map_vjp",
+                chunk_axes=tuple(ScheduledAxis(a, chunks[a], sizes[a]) for a in outer),
+                outer_tiles=tuple((a, tiles[a]) for a in outer),
+                inner_tiles=(("dqk", tiles["dqk"]), ("dv", tiles["dv"])),
+                direction="backward",
+            ),
+        ),
+        sizes=tuple(sorted(sizes.items())),
+    )
+    torch.manual_seed(7)
+    q = (torch.randn(sizes["h"], sizes["l"], sizes["dqk"]) * 0.2).to(torch.bfloat16)
+    k = (torch.randn(sizes["h"], sizes["r"], sizes["dqk"]) * 0.2).to(torch.bfloat16)
+    v = (torch.randn(sizes["h"], sizes["r"], sizes["dv"]) * 0.2).to(torch.bfloat16)
+    g = torch.randn(sizes["h"], sizes["l"], sizes["dv"], dtype=torch.float32)
+
+    out, grads = execute_primitive_plan_with_backward(
+        prog, plan, {"query": q, "key": k, "value": v}, {"value": g}
+    )
+
+    q_ref = q.float().requires_grad_(True)
+    k_ref = k.float().requires_grad_(True)
+    v_ref = v.float().requires_grad_(True)
+    if causal and sizes["l"] != sizes["r"]:
+        scores = torch.einsum("hld,hrd->hlr", q_ref, k_ref) / (sizes["dqk"] ** 0.5)
+        l_idx = torch.arange(sizes["l"])[:, None]
+        r_idx = torch.arange(sizes["r"])[None, :]
+        scores = scores.masked_fill(r_idx > l_idx, float("-inf"))
+        ref = torch.einsum("hlr,hrd->hld", scores.softmax(dim=-1), v_ref)
+    else:
+        ref = F.scaled_dot_product_attention(
+            q_ref.unsqueeze(0), k_ref.unsqueeze(0), v_ref.unsqueeze(0), is_causal=causal
+        ).squeeze(0)
+    ref.backward(g)
+
+    torch.testing.assert_close(out["value"], ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(grads["query"].float(), q_ref.grad, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(grads["key"].float(), k_ref.grad, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(grads["value"].float(), v_ref.grad, rtol=3e-2, atol=3e-2)
+
+
+def test_forward_chunked_frontier_cost_model_and_autoplanner():
+    from cutilereduce import CuTileBackend, analyze
+
+    hw = _rtx5080_hw()
+    op = _attention_bf16_op(causal=False, dqk=128)
+    sizes = {"h": 8, "l": 1024, "r": 1024, "dqk": 128, "dv": 512}
+    report = analyze(
+        op,
+        sizes,
+        backend=CuTileBackend(),
+        hardware=hw,
+        backward=True,
+        stagewise=True,
+    )
+    fwd_cf_accepted = [
+        e
+        for e in report.sweep.estimates
+        if e.accepted and dict(e.candidate.parameters).get("forward_frontier") == 2
+    ]
+    assert fwd_cf_accepted, "expected accepted forward_frontier=2 candidates"
+    best = report.best_candidate()
+    best_params = dict(best.parameters)
+    # Wide dv=512 overflows SMEM or severely restricts single-kernel occupancy;
+    # forward chunked-frontier tiles dv and wins analytically.
+    assert best_params.get("forward_frontier") == 2
+    assert best_params.get("tile.dv", 512) < 512
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    ("causal", "sizes", "fwd_chunks", "bwd"),
+    [
+        (False, {"h": 2, "l": 256, "r": 256, "dqk": 128, "dv": 256}, {"forward_chunk.h": 1, "forward_chunk.l": 128}, False),
+        (False, {"h": 2, "l": 256, "r": 256, "dqk": 128, "dv": 256}, {"forward_chunk.h": 1, "forward_chunk.l": 128, "forward_chunk.r": 128}, False),
+        (True, {"h": 2, "l": 256, "r": 256, "dqk": 128, "dv": 256}, {"forward_chunk.h": 1, "forward_chunk.l": 128, "forward_chunk.r": 64}, True),
+        (True, {"h": 2, "l": 150, "r": 190, "dqk": 128, "dv": 200}, {"forward_chunk.h": 1, "forward_chunk.l": 64, "forward_chunk.r": 64}, False),
+        (True, {"h": 2, "l": 150, "r": 190, "dqk": 128, "dv": 256}, {"forward_chunk.h": 1, "forward_chunk.l": 64, "forward_chunk.r": 64}, True),
+    ],
+)
+def test_gpu_forward_chunked_frontier_attention(causal, sizes, fwd_chunks, bwd):
+    op = _attention_bf16_op(causal=causal, dqk=sizes["dqk"])
+    hw = CuTileTarget.detect(
+        contraction_flops_per_second=2.25e14,
+        scalar_ops_per_second=5.6e13,
+        transcendental_ops_per_second=7.0e12,
+        bytes_per_second=9.6e11,
+    )
+    prob = PlanningProblem(op.lower(), cutile_analytical_target(hw), sizes=sizes)
+    params = {
+        "forward_frontier": 2,
+        "tile.h": 1,
+        "tile.l": 64,
+        "tile.r": 32,
+        "tile.dv": 64,
+        **fwd_chunks,
+    }
+    if bwd:
+        params.update(
+            {
+                "backward_frontier": 2,
+                "backward_tile.h": 1,
+                "backward_tile.l": 32,
+                "backward_tile.r": 32,
+                "backward_tile.dv": 64,
+                "chunk.h": 1,
+                "chunk.l": 64,
+            }
+        )
+    cand = ScheduleCandidate(
+        "online",
+        tuple(sorted(params.items())),
+        backward=bwd,
+        loop_axis="r" if bwd else None,
+    )
+    compiled = compile_cutile_candidate(op, prob, cand)
+
+    torch.manual_seed(11)
+    q = (torch.randn(sizes["h"], sizes["l"], sizes["dqk"], device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(bwd)
+    k = (torch.randn(sizes["h"], sizes["r"], sizes["dqk"], device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(bwd)
+    v = (torch.randn(sizes["h"], sizes["r"], sizes["dv"], device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(bwd)
+    y = compiled(q, k, v)
+
+    q_ref = q.detach().float().requires_grad_(bwd)
+    k_ref = k.detach().float().requires_grad_(bwd)
+    v_ref = v.detach().float().requires_grad_(bwd)
+    if causal and sizes["l"] != sizes["r"]:
+        scores = torch.einsum("hld,hrd->hlr", q_ref, k_ref) / (sizes["dqk"] ** 0.5)
+        l_idx = torch.arange(sizes["l"], device="cuda")[:, None]
+        r_idx = torch.arange(sizes["r"], device="cuda")[None, :]
+        scores = scores.masked_fill(r_idx > l_idx, float("-inf"))
+        ref = torch.einsum("hlr,hrd->hld", scores.softmax(dim=-1), v_ref)
+    else:
+        ref = F.scaled_dot_product_attention(
+            q_ref.unsqueeze(0), k_ref.unsqueeze(0), v_ref.unsqueeze(0), is_causal=causal
+        ).squeeze(0)
+    torch.testing.assert_close(y.float(), ref, rtol=1e-2, atol=1e-2)
+    if bwd:
+        g = torch.randn_like(y)
+        y.backward(g)
+        ref.backward(g)
+        torch.testing.assert_close(q.grad.float(), q_ref.grad, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(k.grad.float(), k_ref.grad, rtol=3e-2, atol=3e-2)
+        torch.testing.assert_close(v.grad.float(), v_ref.grad, rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gpu_forward_chunked_frontier_attention_matmul():
+    op = _attention_matmul_bf16_op()
+    sizes = {"l": 128, "r": 128, "k": 128, "dq": 64, "dv": 128}
+    hw = CuTileTarget.detect(
+        contraction_flops_per_second=2.25e14,
+        scalar_ops_per_second=5.6e13,
+        transcendental_ops_per_second=7.0e12,
+        bytes_per_second=9.6e11,
+    )
+    prob = PlanningProblem(op.lower(), cutile_analytical_target(hw), sizes=sizes)
+    cand = ScheduleCandidate(
+        "online",
+        (
+            ("backward_frontier", 2),
+            ("backward_tile.dv", 64),
+            ("backward_tile.k", 16),
+            ("backward_tile.l", 16),
+            ("backward_tile.r", 16),
+            ("chunk.l", 64),
+            ("chunk.r", 64),
+            ("forward_chunk.k", 64),
+            ("forward_chunk.l", 64),
+            ("forward_chunk.r", 64),
+            ("forward_frontier", 2),
+            ("tile.dv", 64),
+            ("tile.k", 16),
+            ("tile.l", 32),
+            ("tile.r", 32),
+        ),
+        backward=True,
+        loop_axis="k",
+    )
+    compiled = compile_cutile_candidate(op, prob, cand)
+
+    torch.manual_seed(13)
+    q = (torch.randn(128, 128, 64, device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(True)
+    k = (torch.randn(128, 128, 64, device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(True)
+    v = (torch.randn(128, 128, device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(True)
+    g = torch.randn(128, 128, 128, dtype=torch.float32, device="cuda")
+
+    y = compiled(q, k, v)
+    y.backward(g)
+
+    q_ref = q.detach().float().requires_grad_(True)
+    k_ref = k.detach().float().requires_grad_(True)
+    v_ref = v.detach().float().requires_grad_(True)
+    scores = torch.einsum("lkd,rkd->lrk", q_ref, k_ref)
+    ref = torch.einsum("lrk,kv->lrv", scores.softmax(dim=-1), v_ref)
+    ref.backward(g)
+    torch.testing.assert_close(y, ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(q.grad.float(), q_ref.grad, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(k.grad.float(), k_ref.grad, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(v.grad.float(), v_ref.grad, rtol=3e-2, atol=3e-2)

@@ -436,16 +436,265 @@ class Stage2OutputGroup:
 
 @dataclass(frozen=True)
 class ChunkedFrontierPlan:
-    """Target-neutral 2-stage chunked-frontier decomposition of a backward region."""
+    """Target-neutral 2-stage chunked-frontier decomposition of a backward or forward region."""
 
     inner_plan: InnerAxisPlan
     outer_axes: tuple[str, ...]
     frontier_values: tuple[FrontierValue, ...]
     stage1_results: tuple[tuple[str, int], ...]
     stage2_groups: tuple[Stage2OutputGroup, ...]
+    direction: str = "backward"
+    project_results_by_group: tuple[tuple[str, ...], ...] = ()
+    scalar_project_results: tuple[str, ...] = ()
 
     def frontier_by_id(self) -> dict[int, FrontierValue]:
         return {fv.node_id: fv for fv in self.frontier_values}
+
+
+def _verify_pointwise_over(region: TensorRegion, axes: frozenset[str]) -> None:
+    """Verify that ``region`` performs no reductions, scans, or indexing on ``axes``."""
+    if not axes:
+        return
+    for node in region.nodes:
+        if node.op == "axis_index" and node.attribute("axis") in axes:
+            raise ValueError(
+                f"region indexes inner axis {node.attribute('axis')!r} and is not pointwise"
+            )
+        red = set(_node_reduced_axes(node)) & axes
+        if red:
+            raise ValueError(
+                f"region op {node.op!r} reduces inner axes {sorted(red)} and is not pointwise"
+            )
+        if node.op.startswith(("associative_", "scan_")) and (
+            (set(node.axes) & axes)
+            or any(set(region.nodes[i].axes) & axes for i in node.inputs)
+        ):
+            raise ValueError(
+                f"region op {node.op!r} scans/folds over inner axes and is not pointwise"
+            )
+
+
+def _arg_dependencies(region: TensorRegion, result_nid: int) -> frozenset[str]:
+    """Return formal argument names reachable in the backward slice of ``result_nid``."""
+    arg_name_by_id = {nid: name for name, nid in region.arguments}
+    deps: set[str] = set()
+    visited: set[int] = set()
+    stack = [result_nid]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        if cur in arg_name_by_id:
+            deps.add(arg_name_by_id[cur])
+            continue
+        for inp in region.nodes[cur].inputs:
+            if inp not in visited:
+                stack.append(inp)
+    return frozenset(deps)
+
+
+def slice_region_by_results(
+    region: TensorRegion, result_names: tuple[str, ...]
+) -> TensorRegion:
+    """Extract a self-contained subregion computing ``result_names`` (preserving order)."""
+    res_map = dict(region.results)
+    arg_name_by_id = {nid: name for name, nid in region.arguments}
+    keep: set[int] = set()
+    stack = [res_map[name] for name in result_names]
+    while stack:
+        cur = stack.pop()
+        if cur in keep:
+            continue
+        keep.add(cur)
+        for inp in region.nodes[cur].inputs:
+            if inp not in keep:
+                stack.append(inp)
+    old_to_new: dict[int, int] = {}
+    new_nodes: list[TensorNode] = []
+    new_args: list[tuple[str, int]] = []
+    for oid in sorted(keep):
+        nid = len(new_nodes)
+        old_to_new[oid] = nid
+        node = region.nodes[oid]
+        if node.op == "argument":
+            new_nodes.append(
+                TensorNode(nid, "argument", (), node.axes, node.dtype, node.attributes)
+            )
+            new_args.append((arg_name_by_id[oid], nid))
+        else:
+            new_nodes.append(
+                TensorNode(
+                    nid,
+                    node.op,
+                    tuple(old_to_new[i] for i in node.inputs),
+                    node.axes,
+                    node.dtype,
+                    node.attributes,
+                )
+            )
+    new_results = tuple((name, old_to_new[res_map[name]]) for name in result_names)
+    used_axes = tuple(
+        a
+        for a in region.axes
+        if any(a in n.axes for n in new_nodes)
+        or any(n.op == "axis_index" and n.attribute("axis") == a for n in new_nodes)
+    )
+    return TensorRegion(used_axes, tuple(new_nodes), tuple(new_args), new_results)
+
+
+def _collect_stage2_groups_and_frontier(
+    region: TensorRegion,
+    inner_plan: InnerAxisPlan,
+    outer_axes: tuple[str, ...],
+    *,
+    group_prefix: str,
+    verify_additive_k: bool,
+) -> tuple[tuple[Stage2OutputGroup, ...], tuple[FrontierValue, ...]]:
+    """Shared Stage-2 grouping, frontier extraction, and storage_dtype narrowing."""
+    outer_set = set(outer_axes)
+    tiled_set = set(inner_plan.tiled_axes)
+    arg_ids = {node_id for _, node_id in region.arguments}
+    frontier_set = {
+        node.id
+        for node in region.nodes
+        if not (set(node.axes) & tiled_set)
+    }
+
+    grouped: dict[tuple[tuple[str, ...], tuple[str, ...]], list[tuple[str, int]]] = {}
+    for group in inner_plan.phase2_groups:
+        for res_name, res_nid in group.results:
+            res_axes = region.nodes[res_nid].axes
+            grid_outer = tuple(a for a in outer_axes if a in res_axes)
+            key = (grid_outer, group.out_axes)
+            grouped.setdefault(key, []).append((res_name, res_nid))
+
+    stage2_groups: list[Stage2OutputGroup] = []
+    all_frontier_ids: list[int] = []
+    frontier_consumers: dict[int, list[int]] = {}
+
+    for g_idx, ((grid_outer, grid_inner), res_list) in enumerate(grouped.items()):
+        k_outer = tuple(a for a in outer_axes if a not in grid_outer)
+        slice_nodes: set[int] = set()
+        tiled_args: set[int] = set()
+        untiled_args: set[int] = set()
+        frontier_ids: list[int] = []
+        index_ids: list[int] = []
+        uses_domain_valid = False
+
+        stack = [nid for _, nid in res_list]
+        while stack:
+            cur = stack.pop()
+            if cur in arg_ids:
+                if set(region.nodes[cur].axes) & tiled_set:
+                    tiled_args.add(cur)
+                else:
+                    untiled_args.add(cur)
+                continue
+            cur_node = region.nodes[cur]
+            if cur in frontier_set:
+                if cur_node.op in _INLINE_FRONTIER_OPS:
+                    if cur not in slice_nodes:
+                        slice_nodes.add(cur)
+                elif cur_node.op == "axis_index":
+                    if cur not in index_ids:
+                        index_ids.append(cur)
+                elif cur_node.op == "domain_valid":
+                    uses_domain_valid = True
+                else:
+                    if cur not in frontier_ids:
+                        frontier_ids.append(cur)
+                continue
+            if cur in slice_nodes:
+                continue
+            slice_nodes.add(cur)
+            for inp in cur_node.inputs:
+                stack.append(inp)
+
+        ordered_body = tuple(sorted(slice_nodes))
+        if verify_additive_k:
+            _verify_additive_over_k(region, ordered_body, k_outer)
+
+        frontier_id_set = set(frontier_ids)
+        for nid in ordered_body:
+            node = region.nodes[nid]
+            for inp in node.inputs:
+                if inp in frontier_id_set:
+                    frontier_consumers.setdefault(inp, []).append(nid)
+        for _, res_nid in res_list:
+            if res_nid in frontier_id_set:
+                frontier_consumers.setdefault(res_nid, []).append(-1)
+
+        for fid in frontier_ids:
+            if fid not in all_frontier_ids:
+                all_frontier_ids.append(fid)
+
+        stage2_groups.append(
+            Stage2OutputGroup(
+                name=f"{group_prefix}_{g_idx}",
+                grid_outer_axes=grid_outer,
+                grid_inner_axes=grid_inner,
+                k_outer_axes=k_outer,
+                body_nodes=ordered_body,
+                frontier_ids=tuple(frontier_ids),
+                untiled_arg_ids=tuple(sorted(untiled_args)),
+                tiled_arg_ids=tuple(sorted(tiled_args)),
+                results=tuple(res_list),
+                index_node_ids=tuple(sorted(index_ids)),
+                uses_domain_valid=uses_domain_valid,
+            )
+        )
+
+    if not all_frontier_ids:
+        raise ValueError(
+            "chunked-frontier schedule requires at least one materialized frontier value"
+        )
+
+    frontier_values: list[FrontierValue] = []
+    for fid in sorted(all_frontier_ids):
+        fnode = region.nodes[fid]
+        if not (set(fnode.axes) & outer_set):
+            raise ValueError(
+                f"frontier node {fid} ({fnode.op}) has no outer axes to chunk"
+            )
+        ir_dtype = fnode.dtype
+        consumer_dtypes: set[str] = set()
+        for cid in frontier_consumers.get(fid, ()):
+            if cid < 0:
+                consumer_dtypes.add(ir_dtype)
+                continue
+            cnode = region.nodes[cid]
+            if (
+                cnode.op in {"contract", "contract_accumulate"}
+                and fid in cnode.inputs[:2]
+            ):
+                precision = dict(cnode.attributes).get("precision")
+                if (
+                    isinstance(precision, ContractionPrecision)
+                    and precision.operand_dtype is not None
+                ):
+                    consumer_dtypes.add(precision.operand_dtype)
+                else:
+                    consumer_dtypes.add(ir_dtype)
+            elif cnode.op == "cast" and len(cnode.inputs) == 1 and cnode.inputs[0] == fid:
+                consumer_dtypes.add(cnode.dtype)
+            else:
+                consumer_dtypes.add(ir_dtype)
+        storage_dtype = ir_dtype
+        if len(consumer_dtypes) == 1:
+            candidate_dtype = next(iter(consumer_dtypes))
+            if DTYPE_BYTES.get(candidate_dtype, 99) < DTYPE_BYTES.get(ir_dtype, 0):
+                storage_dtype = candidate_dtype
+        frontier_values.append(
+            FrontierValue(
+                node_id=fid,
+                axes=fnode.axes,
+                ir_dtype=ir_dtype,
+                storage_dtype=storage_dtype,
+            )
+        )
+
+    return tuple(stage2_groups), tuple(frontier_values)
 
 
 def _verify_additive_over_k(
@@ -514,13 +763,6 @@ def build_chunked_frontier_plan(
             "chunked-frontier backward requires at least one tiled inner output group"
         )
     outer_set = set(outer_axes)
-    tiled_set = set(inner_plan.tiled_axes)
-    arg_ids = {node_id for _, node_id in region.arguments}
-    frontier_set = {
-        node.id
-        for node in region.nodes
-        if not (set(node.axes) & tiled_set)
-    }
 
     # Ensure Stage-1-only results (if any) do not drop outer axes (which would need atomics).
     for res_name, res_nid in inner_plan.phase1_results:
@@ -534,148 +776,149 @@ def build_chunked_frontier_plan(
                 f"Stage-1 result {res_name!r} reduces outer axes {sorted(missing_outer)}"
             )
 
-    # Split Phase-2 results by (grid_outer_axes, grid_inner_axes).
-    grouped: dict[tuple[tuple[str, ...], tuple[str, ...]], list[tuple[str, int]]] = {}
-    for group in inner_plan.phase2_groups:
-        for res_name, res_nid in group.results:
-            res_axes = region.nodes[res_nid].axes
-            grid_outer = tuple(a for a in outer_axes if a in res_axes)
-            key = (grid_outer, group.out_axes)
-            grouped.setdefault(key, []).append((res_name, res_nid))
-
-    stage2_groups: list[Stage2OutputGroup] = []
-    all_frontier_ids: list[int] = []
-    frontier_consumers: dict[int, list[int]] = {}
-
-    for g_idx, ((grid_outer, grid_inner), res_list) in enumerate(grouped.items()):
-        k_outer = tuple(a for a in outer_axes if a not in grid_outer)
-        slice_nodes: set[int] = set()
-        tiled_args: set[int] = set()
-        untiled_args: set[int] = set()
-        frontier_ids: list[int] = []
-        index_ids: list[int] = []
-        uses_domain_valid = False
-
-        stack = [nid for _, nid in res_list]
-        while stack:
-            cur = stack.pop()
-            if cur in arg_ids:
-                if set(region.nodes[cur].axes) & tiled_set:
-                    tiled_args.add(cur)
-                else:
-                    untiled_args.add(cur)
-                continue
-            cur_node = region.nodes[cur]
-            if cur in frontier_set:
-                if cur_node.op in _INLINE_FRONTIER_OPS:
-                    if cur not in slice_nodes:
-                        slice_nodes.add(cur)
-                elif cur_node.op == "axis_index":
-                    if cur not in index_ids:
-                        index_ids.append(cur)
-                elif cur_node.op == "domain_valid":
-                    uses_domain_valid = True
-                else:
-                    if cur not in frontier_ids:
-                        frontier_ids.append(cur)
-                continue
-            if cur in slice_nodes:
-                continue
-            slice_nodes.add(cur)
-            for inp in cur_node.inputs:
-                stack.append(inp)
-
-        ordered_body = tuple(sorted(slice_nodes))
-        _verify_additive_over_k(region, ordered_body, k_outer)
-
-        # Record consumers of each frontier node for storage_dtype narrowing.
-        frontier_id_set = set(frontier_ids)
-        for nid in ordered_body:
-            node = region.nodes[nid]
-            for inp in node.inputs:
-                if inp in frontier_id_set:
-                    frontier_consumers.setdefault(inp, []).append(nid)
-        for _, res_nid in res_list:
-            if res_nid in frontier_id_set:
-                frontier_consumers.setdefault(res_nid, []).append(-1)
-
-        for fid in frontier_ids:
-            if fid not in all_frontier_ids:
-                all_frontier_ids.append(fid)
-
-        stage2_groups.append(
-            Stage2OutputGroup(
-                name=f"map_finalize_stage2_{g_idx}",
-                grid_outer_axes=grid_outer,
-                grid_inner_axes=grid_inner,
-                k_outer_axes=k_outer,
-                body_nodes=ordered_body,
-                frontier_ids=tuple(frontier_ids),
-                untiled_arg_ids=tuple(sorted(untiled_args)),
-                tiled_arg_ids=tuple(sorted(tiled_args)),
-                results=tuple(res_list),
-                index_node_ids=tuple(sorted(index_ids)),
-                uses_domain_valid=uses_domain_valid,
-            )
-        )
-
-    if not all_frontier_ids:
-        raise ValueError(
-            "chunked-frontier backward requires at least one materialized frontier value"
-        )
-
-    frontier_values: list[FrontierValue] = []
-    for fid in sorted(all_frontier_ids):
-        fnode = region.nodes[fid]
-        if not (set(fnode.axes) & outer_set):
-            raise ValueError(
-                f"frontier node {fid} ({fnode.op}) has no outer axes to chunk"
-            )
-        ir_dtype = fnode.dtype
-        # Automatically narrow storage_dtype iff every Phase-2 consumer narrows
-        # this frontier value to the exact same smaller operand/cast dtype.
-        consumer_dtypes: set[str] = set()
-        for cid in frontier_consumers.get(fid, ()):
-            if cid < 0:
-                consumer_dtypes.add(ir_dtype)
-                continue
-            cnode = region.nodes[cid]
-            if (
-                cnode.op in {"contract", "contract_accumulate"}
-                and fid in cnode.inputs[:2]
-            ):
-                precision = dict(cnode.attributes).get("precision")
-                if (
-                    isinstance(precision, ContractionPrecision)
-                    and precision.operand_dtype is not None
-                ):
-                    consumer_dtypes.add(precision.operand_dtype)
-                else:
-                    consumer_dtypes.add(ir_dtype)
-            elif cnode.op == "cast" and len(cnode.inputs) == 1 and cnode.inputs[0] == fid:
-                consumer_dtypes.add(cnode.dtype)
-            else:
-                consumer_dtypes.add(ir_dtype)
-        storage_dtype = ir_dtype
-        if len(consumer_dtypes) == 1:
-            candidate_dtype = next(iter(consumer_dtypes))
-            if DTYPE_BYTES.get(candidate_dtype, 99) < DTYPE_BYTES.get(ir_dtype, 0):
-                storage_dtype = candidate_dtype
-        frontier_values.append(
-            FrontierValue(
-                node_id=fid,
-                axes=fnode.axes,
-                ir_dtype=ir_dtype,
-                storage_dtype=storage_dtype,
-            )
-        )
+    stage2_groups, frontier_values = _collect_stage2_groups_and_frontier(
+        region,
+        inner_plan,
+        outer_axes,
+        group_prefix="map_finalize_stage2",
+        verify_additive_k=True,
+    )
 
     return ChunkedFrontierPlan(
         inner_plan=inner_plan,
         outer_axes=outer_axes,
-        frontier_values=tuple(frontier_values),
+        frontier_values=frontier_values,
         stage1_results=inner_plan.phase1_results,
-        stage2_groups=tuple(stage2_groups),
+        stage2_groups=stage2_groups,
+        direction="backward",
+    )
+
+
+def build_forward_chunked_frontier_plan(
+    map_fold: TensorRegion,
+    execution_combine: TensorRegion,
+    project_output: TensorRegion,
+    batch_axes: tuple[str, ...],
+    fold_axes: tuple[str, ...],
+    tiled_inner_axes: tuple[str, ...],
+    *,
+    global_arguments: frozenset[str] | None = None,
+) -> ChunkedFrontierPlan:
+    """Decompose a forward ``map_fold`` + ``execution_combine`` + ``project_output``
+    into Stage-1 frontier/scalar-carrier materialization and atomic-free Stage-2 groups.
+
+    Raises ``ValueError`` if the forward regions cannot be safely tiled as a
+    2-stage chunked-frontier schedule.
+    """
+    outer_axes = (*batch_axes, *fold_axes)
+    batch_set = set(batch_axes)
+    fold_set = set(fold_axes)
+    inner_plan = build_inner_axis_plan(
+        map_fold, tiled_inner_axes, global_arguments=global_arguments
+    )
+    if not inner_plan.tiled_axes or not inner_plan.phase2_groups:
+        raise ValueError(
+            "chunked-frontier forward requires at least one tiled free inner output group"
+        )
+
+    # Every Stage-1 result is a scalar carrier field whose axes must lie within batch_axes.
+    scalar_carrier_names: set[str] = set()
+    for res_name, res_nid in inner_plan.phase1_results:
+        res_axes = set(map_fold.nodes[res_nid].axes)
+        if res_axes & fold_set:
+            raise ValueError(
+                f"forward Stage-1 carrier {res_name!r} unexpectedly retains fold axes"
+            )
+        if res_axes - batch_set:
+            raise ValueError(
+                f"forward Stage-1 carrier {res_name!r} retains untiled inner axes {sorted(res_axes - batch_set)}"
+            )
+        scalar_carrier_names.add(res_name)
+
+    stage2_groups, frontier_values = _collect_stage2_groups_and_frontier(
+        map_fold,
+        inner_plan,
+        outer_axes,
+        group_prefix="map_fold_stage2",
+        verify_additive_k=False,
+    )
+
+    # Every Stage-2 group must reduce exactly fold_axes (grid over batch_axes + grid_inner_axes).
+    all_free_inner: set[str] = set()
+    group_carrier_names: list[set[str]] = []
+    for group in stage2_groups:
+        if set(group.k_outer_axes) != fold_set:
+            raise ValueError(
+                f"forward Stage-2 group {group.name!r} k_outer_axes {group.k_outer_axes} "
+                f"must equal fold_axes {fold_axes}"
+            )
+        all_free_inner.update(group.grid_inner_axes)
+        group_carrier_names.append({rname for rname, _ in group.results})
+
+    free_inner_frozen = frozenset(all_free_inner)
+    _verify_pointwise_over(execution_combine, free_inner_frozen)
+    _verify_pointwise_over(project_output, free_inner_frozen)
+
+    # Verify execution_combine independence:
+    # - Scalar carrier results depend only on scalar carrier args.
+    # - Group g's inner carrier results depend only on scalar + group g args.
+    combine_res_map = dict(execution_combine.results)
+    scalar_suffixes = {n.removeprefix("execution.") for n in scalar_carrier_names}
+    for s_name in scalar_carrier_names:
+        deps = _arg_dependencies(execution_combine, combine_res_map[s_name])
+        dep_suffixes = {d.split(".", 1)[1] for d in deps if "." in d}
+        if dep_suffixes - scalar_suffixes:
+            raise ValueError(
+                f"execution_combine scalar result {s_name!r} depends on inner carrier fields "
+                f"{sorted(dep_suffixes - scalar_suffixes)}"
+            )
+    for g_idx, g_names in enumerate(group_carrier_names):
+        g_suffixes = {n.removeprefix("execution.") for n in g_names}
+        allowed_suffixes = scalar_suffixes | g_suffixes
+        for r_name in g_names:
+            deps = _arg_dependencies(execution_combine, combine_res_map[r_name])
+            dep_suffixes = {d.split(".", 1)[1] for d in deps if "." in d}
+            if dep_suffixes - allowed_suffixes:
+                raise ValueError(
+                    f"execution_combine group {g_idx} result {r_name!r} cross-depends on "
+                    f"{sorted(dep_suffixes - allowed_suffixes)}"
+                )
+
+    # Assign each project_output result to either scalar_project_results or a single Stage-2 group.
+    project_by_group: list[list[str]] = [[] for _ in stage2_groups]
+    scalar_project: list[str] = []
+    for p_name, p_nid in project_output.results:
+        deps = _arg_dependencies(project_output, p_nid)
+        inner_deps = deps - scalar_carrier_names
+        if not inner_deps:
+            scalar_project.append(p_name)
+            continue
+        matching_groups = [
+            g_idx
+            for g_idx, g_names in enumerate(group_carrier_names)
+            if inner_deps & g_names
+        ]
+        if len(matching_groups) != 1:
+            raise ValueError(
+                f"project_output result {p_name!r} depends on {len(matching_groups)} Stage-2 groups"
+            )
+        g_idx = matching_groups[0]
+        if inner_deps - group_carrier_names[g_idx]:
+            raise ValueError(
+                f"project_output result {p_name!r} depends on unknown carrier fields "
+                f"{sorted(inner_deps - group_carrier_names[g_idx])}"
+            )
+        project_by_group[g_idx].append(p_name)
+
+    return ChunkedFrontierPlan(
+        inner_plan=inner_plan,
+        outer_axes=outer_axes,
+        frontier_values=frontier_values,
+        stage1_results=inner_plan.phase1_results,
+        stage2_groups=stage2_groups,
+        direction="forward",
+        project_results_by_group=tuple(tuple(items) for items in project_by_group),
+        scalar_project_results=tuple(scalar_project),
     )
 
 

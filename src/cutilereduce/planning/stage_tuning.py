@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import partial
 import math
 
 from .stages import StagedPlan, best_compatible, estimated_time
@@ -90,12 +91,17 @@ def tune_stages(
     for options in groups.values():
         options.sort(key=lambda s: estimates[s.key])
         chosen = []
-        if options[0].direction == "forward":
-            for family in dict.fromkeys(s.representative.family for s in options):
+        if options[0].slot in ("forward", "finalize") and per_family > 0:
+            def _variant(stage):
+                return (
+                    stage.identity[2]
+                    if len(stage.identity) > 2
+                    else stage.representative.family
+                )
+
+            for variant in dict.fromkeys(_variant(s) for s in options):
                 chosen.extend(
-                    [s for s in options if s.representative.family == family][
-                        :per_family
-                    ]
+                    [s for s in options if _variant(s) == variant][:per_family]
                 )
         chosen = chosen[:candidate_count]
         chosen.extend(s for s in options if s not in chosen)
@@ -112,7 +118,7 @@ def tune_stages(
             fixture.validate(runner)
             seconds = float(
                 execution.measure_stage(
-                    lambda: runner.run(context),
+                    partial(runner.run, context),
                     inputs,
                     warmup=warmup,
                     iterations=iterations,

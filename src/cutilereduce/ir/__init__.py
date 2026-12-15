@@ -11,9 +11,11 @@ from .facts import (
     InnerReductionSite,
     Stage2OutputGroup,
     build_chunked_frontier_plan,
+    build_forward_chunked_frontier_plan,
     build_inner_axis_plan,
     extract_chunked_frontier_subregions,
     inner_axis_roles,
+    slice_region_by_results,
 )
 from .ops_api import *  # noqa: F403
 from .ops_api import __all__ as _ops_all
@@ -57,10 +59,12 @@ __all__ = [
     "TileMaskGuard",
     "apply_precision_policy",
     "build_chunked_frontier_plan",
+    "build_forward_chunked_frontier_plan",
     "build_inner_axis_plan",
     "build_tile_mask_guard",
     "extract_chunked_frontier_subregions",
     "inner_axis_roles",
     "plan_contraction",
     "plan_region",
+    "slice_region_by_results",
 ]
