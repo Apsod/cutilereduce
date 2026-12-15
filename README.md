@@ -105,7 +105,8 @@ y_tuned = tuned.executable(q, k, v)
 
 Measured on an NVIDIA GeForce RTX 5080 (`sm_120`, BF16 inputs, FP32 accumulation,
 L2-flushed timings, accuracy verified against FP32 PyTorch references) with
-disjoint stagewise shortlist tuning (`candidate_count=8, per_family=2`):
+disjoint stagewise shortlist tuning (`candidate_count=8, per_family=2`; full
+per-stage breakdown in [benchmarks/experimental_cutile/rtx5080/report.md](benchmarks/experimental_cutile/rtx5080/report.md)):
 
 | Workload | Shape | Tuned (`fwd / bwd / tot`, ms) | PyTorch BF16 Ref (`fwd / bwd / tot`, ms) | vs. PyTorch |
 | :--- | :--- | :--- | :--- | :--- |
