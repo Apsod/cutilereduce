@@ -1,74 +1,156 @@
 # CutileReduce
 
-CutileReduce is an algebra-driven, multi-target compiler for memory-efficient
-tiled reductions (monoidal folds) with automatic forward and backward
-generation. You describe **what** a fold computes — its named-axis inputs, a
-logical map, and an associative algebra — and the compiler decides **how**:
-backward VJPs, tiling, loops, intra-tile fusion, buffer reuse, and write
-strategy.
+CutileReduce is an algebra-driven compiler for memory-efficient tiled reductions
+(monoidal folds) targeting NVIDIA **CUDA Tile (`cuda.tile`)** GPUs, with automatic
+forward and reverse-mode backward generation. You describe **what** a fold
+computes — its named-axis inputs, a logical map, and an associative algebra —
+and the compiler derives **how**: backward VJPs, outer and inner tiling,
+2-stage chunked-frontier schedules, L2-aware analytical planning, and disjoint
+stagewise autotuning.
 
-## Documentation
-
-- [Package overview & API contract](src/cutilereduce/README.md) — `@fold`, `FoldSpec`, built-in algebras, `PrecisionPolicy`, and extension contracts.
-- [Design notes](src/cutilereduce/DESIGN.md) — IR layers, scoped tensor DSL, autodiff, and backend architecture.
-- [Analytical planning & tuning](src/cutilereduce/PLANNING.md) — `PlanningProblem`, `PrimitivePlan`, `TiledStage` SSA, CPU/CuTile cost models, and stagewise autotuning.
-- [Structural accounting](src/cutilereduce/ACCOUNTING.md) — `RegionFacts`, `ScheduleDomain`, and write ownership.
-
-## Quick Example
+## Quick Example (CuTile GPU)
 
 ```python
+import torch
+import torch.nn.functional as F
 from cutilereduce import (
-    CpuBackend, CpuTarget, FoldSpec, LogWeightedSum,
-    TensorSpec, compile, fold, jit_fold, tune,
+    CuTileBackend, CuTileTarget, FoldSpec, LogWeightedSum,
+    PrecisionPolicy, TensorSpec, compile, fold, tune,
 )
 from cutilereduce.algebra.lws import LWSFactor
-from cutilereduce.ir import contract
+from cutilereduce.ir import cast, contract
 
 spec = FoldSpec(
     {
-        "query": TensorSpec(("h", "l", "dqk"), "float32"),
-        "key": TensorSpec(("h", "r", "dqk"), "float32"),
-        "value": TensorSpec(("h", "r", "dv"), "float32"),
+        "query": TensorSpec(("h", "l", "dqk"), "bfloat16"),
+        "key": TensorSpec(("h", "r", "dqk"), "bfloat16"),
+        "value": TensorSpec(("h", "r", "dv"), "bfloat16"),
     },
     batch_axes=("h", "l"),
     fold_axes=("r",),
 )
 
-@fold(spec=spec, algebra=LogWeightedSum(("dv",)), read=lambda s: s.value)
+@fold(
+    spec=spec,
+    algebra=LogWeightedSum(("dv",)),
+    read=lambda s: s.value,
+    precision=PrecisionPolicy(
+        matmul_operand_dtype="bfloat16",
+        matmul_accumulator_dtype="float32",
+        allow_matmul_rounding=True,
+    ),
+)
 def attention(inputs):
     return LWSFactor(
-        log_weight=contract(inputs["query"], inputs["key"], over=("dqk",)),
-        value=inputs["value"],
+        log_weight=contract(inputs["query"], inputs["key"], over=("dqk",), dtype="float32")
+        * (128.0 ** -0.5),
+        value=cast(inputs["value"], "float32"),
     )
 
-sizes = {"h": 1, "l": 1024, "r": 1024, "dqk": 64, "dv": 64}
-fn = compile(attention, sizes, backend=CpuBackend(), hardware=CpuTarget.detect(), backward=True)
+sizes = {"h": 8, "l": 2048, "r": 2048, "dqk": 128, "dv": 128}
+hardware = CuTileTarget.detect(
+    contraction_flops_per_second=2.25e14,
+    scalar_ops_per_second=5.6e13,
+    transcendental_ops_per_second=7.0e12,
+    bytes_per_second=9.6e11,
+)
+backend = CuTileBackend()
+
+# 1) Zero-tuning stagewise analytical compile (forward + backward autograd)
+fn = compile(attention, sizes, backend=backend, hardware=hardware, backward=True)
+
+q = (torch.randn(8, 2048, 128, device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(True)
+k = (torch.randn(8, 2048, 128, device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(True)
+v = (torch.randn(8, 2048, 128, device="cuda") * 0.1).to(torch.bfloat16).requires_grad_(True)
+y = fn(q, k, v)
+y.backward(torch.randn_like(y))
+
+# 2) Optional disjoint shortlist empirical tuning (forward / embed / finalize tuned independently)
+ref = lambda q, k, v: F.scaled_dot_product_attention(
+    q.float().unsqueeze(0), k.float().unsqueeze(0), v.float().unsqueeze(0)
+).squeeze(0)
+tuned = tune(
+    attention, sizes, (q, k, v),
+    backend=backend, hardware=hardware, reference=ref,
+    backward=True, candidate_count=8, per_family=2, rtol=5e-2, atol=5e-2,
+)
+y_tuned = tuned.executable(q, k, v)
 ```
+
+## CuTile Backend Highlights
+
+- **Forward & Backward 2-Stage Chunked-Frontier Schedules (`forward_frontier=2`, `backward_frontier=2`)**:
+  Decomposes high-SMEM or wide-inner-dimension folds into an atomic-free 2-stage
+  pipeline inside a serial multi-axis outer-chunk loop (`forward_chunk.<axis>`,
+  `chunk.<axis>`), keeping frontier intermediates (`P`, `dS`, `W`) in L2 cache
+  with automatic storage narrowing (`float32 → bfloat16` when every Stage-2
+  consumer is a BF16 MMA) and double-buffered scalar carrier updates across fold
+  chunks.
+- **Inner-Axis Tiling**: K-tiling over reduced inner dimensions (e.g., `dqk`, `d`)
+  and grid-parallel tiling over free inner dimensions (e.g., `dv`), with fused
+  permuted 3D `ct.mma` accumulation inside K-loops and 2D group-M CTA swizzling.
+- **Schedule Families**: Supports single-pass `online`, partitioned `partial_fold`,
+  ordered `partial_scan_checkpoints` (for prefix-dependent algebras like `Affine` /
+  `AffineLWS`), and chunked-frontier schedules, plus causal/interval mask guards
+  and zero-copy pass-through aliasing in `embed_output_vjp`.
+- **L2- & SMEM-Aware Analytical Planner + Disjoint Stagewise Autotuning**:
+  `CuTileCostModel` models Tensor Core MMA tile efficiency, SMEM residency and
+  occupancy, pipelined stream/compute overlap, and L2 broadcast vs. chunk scratch
+  residency. Forward, `embed`, and `finalize` stages are searched and empirically
+  tuned independently and composed over artifact contracts, using
+  `cuda.tile.tune.exhaustive_search` for single-kernel stages and L2-flushed
+  adaptive trimmed-CI timing for multi-kernel stages.
+
+## RTX 5080 Benchmark Snapshot
+
+Measured on an NVIDIA GeForce RTX 5080 (`sm_120`, BF16 inputs, FP32 accumulation,
+L2-flushed timings, accuracy verified against FP32 PyTorch references) with
+disjoint stagewise shortlist tuning (`candidate_count=8, per_family=2`):
+
+| Workload | Shape | Tuned (`fwd / bwd / tot`, ms) | PyTorch BF16 Ref (`fwd / bwd / tot`, ms) | vs. PyTorch |
+| :--- | :--- | :--- | :--- | :--- |
+| `attention` | `H=8, L=2048, R=2048, d=128` | `0.314 / 0.973 / 1.287` | `0.225 / 0.550 / 0.775` (cuDNN SDPA) | `1.66×` (`1.40×` fwd) |
+| `causal_attention` | `H=8, L=2048, R=2048, d=128` | `0.209 / 0.747 / 0.956` | `0.164 / 0.307 / 0.471` (cuDNN SDPA) | `2.03×` (`1.27×` fwd) |
+| `attention` (wide `dv`) | `H=8, L=2048, R=2048, dqk=128, dv=512` | `0.851 / 1.993 / 2.844` | `1.445 / 9.702 / 11.147` (SDPA) | **`0.26×` (3.92× faster)** |
+| `attention_matmul` | `L=256, R=256, K=512, dq=64, dv=64` | `0.427 / 1.887 / 2.315` | `1.474 / 3.614 / 5.089` | **`0.45×` (2.20× faster)** |
+| `attention_matmul` (wide `dv`) | `L=256, R=256, K=512, dq=64, dv=256` | `0.800 / 2.713 / 3.513` | `1.558 / 3.878 / 5.436` | **`0.65×` (1.55× faster)** |
+| `xentropy` | `L=2048, D=4096, V=16384` | `2.745 / 10.133 / 12.878` | `2.946 / 5.780 / 8.727` | `1.48×` (**`0.93×` fwd**) |
 
 ## Architecture
 
 - **`cutilereduce.core`**: Symbolic expressions, polynomials, and accounting measures.
-- **`cutilereduce.ir`**: Named-axis SSA (`TensorProgram`, `TensorRegion`), reverse-mode `vjp`, `PrecisionPolicy`, algebraic/mask passes (`TileMaskGuard`), target-neutral intra-tile `RegionPlan` (fusion, row pipelines, liveness, buffer reuse), and `ContractionPlan`.
-- **`cutilereduce.algebra`**: Built-in monoids & fold algebras (`Add`, `LogSumExp`, `LogWeightedSum`, `Affine`, `AffineLWS`, `Product`, `SemidirectProduct`) and law verification (`verify_algebra`).
-- **`cutilereduce.compiler`**: `@fold`, `FoldSpec`, `FoldOperator`, lowering to closed symbolic `TensorRegion`s.
-- **`cutilereduce.planning`**: Schedule templates, 5-primitive `PrimitivePlan`, `TiledStage` SSA, analytical cost sweeps, and stagewise tuning.
+- **`cutilereduce.ir`**: Named-axis SSA (`TensorProgram`, `TensorRegion`), reverse-mode `vjp`, `PrecisionPolicy`, constant/mask passes (`TileMaskGuard`), contraction planning (`ContractionPlan`), and target-neutral `InnerAxisPlan` / `ChunkedFrontierPlan` decompositions.
+- **`cutilereduce.algebra`**: Built-in monoids & fold algebras (`Add`, `LogSumExp`, `LogWeightedSum`, `Affine`, `AffineLWS`, `LogScaleAffine`, `Product`, `SemidirectProduct`) and law verification (`verify_algebra`).
+- **`cutilereduce.compiler`**: `@fold`, `FoldSpec`, `FoldOperator`, and lowering to closed symbolic `TensorRegion`s.
+- **`cutilereduce.planning`**: Schedule templates, canonical primitive stages (`MapStage`, `FoldStage`, `MapFoldStage`, `ScanStage`, `MapScanStage`, `ChunkedFrontierStage`), `TiledStage` SSA, batched NumPy analytical sweeps, and disjoint stagewise tuning.
 - **`cutilereduce.backends`**:
-  - `reference.py`: Pure-PyTorch oracle interpreter.
-  - `cpu/`: Native C++ `at::vec` SIMD + 16-row L1 strip-mining, OpenMP loops, in-place ATen GEMMs, and `load_inline` autograd runtime.
-  - `cutile/`: `@ct.kernel` / `@ct.function` emitter, `ct.mma` with FP32 persistent/atomic gradient accumulation, and CuTile launch runtime.
+  - `cutile/`: Primary GPU backend — `@ct.kernel` / `@ct.function` emitter, `ct.mma` contractions, forward/backward chunked-frontier lowering, `CuTileCostModel`, `cuda.tile.tune.exhaustive_search` + L2-flushed adaptive benchmarking, and PyTorch autograd runtime.
+  - `cpu/`: Secondary native C++ backend (`CpuBackend`, `CpuTarget`) using `at::vec` SIMD, L1 strip-mining, OpenMP loops, and `load_inline` autograd execution.
+  - `reference.py`: Pure-PyTorch oracle interpreter for all primitive stages (including forward/backward chunked-frontier).
 
-## Running Tests, Examples, and Benchmarks
+## Documentation
+
+- [Package overview & API contract](src/cutilereduce/README.md) — `@fold`, `FoldSpec`, built-in algebras, `PrecisionPolicy`, and extension contracts.
+- [Design notes](src/cutilereduce/DESIGN.md) — IR layers, scoped tensor DSL, autodiff, and backend architecture.
+- [Analytical planning & tuning](src/cutilereduce/PLANNING.md) — `PlanningProblem`, `PrimitivePlan`, `TiledStage` SSA, cost models, and stagewise autotuning.
+- [Structural accounting](src/cutilereduce/ACCOUNTING.md) — `RegionFacts`, `ScheduleDomain`, and write ownership.
+
+## Requirements, Tests, and Examples
+
+Requires Python ≥ 3.13, PyTorch with CUDA, and `cuda-tile[tileiras]==1.8.1` (see [pyproject.toml](pyproject.toml)).
 
 ```console
 # Lint (ruff), test suite (pytest), and static typecheck (ty)
 make quality
 
-# CPU multi-workload benchmark (attention, causal_attention, xentropy, attention_matmul)
-make bench_cpu BENCH_CPU_WORKLOAD=attention
-make bench_cpu BENCH_CPU_WORKLOAD=xentropy BENCH_CPU_LENGTH=1024 BENCH_CPU_DIMENSION=256
+# CuTile chunked-frontier & GPU correctness tests
+PYTHONPATH=src:. uv run pytest -v tests/test_chunked_frontier.py
 
 # Target-free analytical planning & accounting examples
 uv run -m examples.planning --backend cutile --length 1024 --backward --json /tmp/sweep.json
 uv run -m examples.accounting
 uv run -m examples.attention --length 4096 --right 4096 --validate
+
+# CPU backend benchmark (optional)
+make bench_cpu BENCH_CPU_WORKLOAD=attention
 ```
