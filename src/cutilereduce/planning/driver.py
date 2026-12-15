@@ -26,6 +26,54 @@ class AnalysisReport:
     def shortlist(self, count=20, *, per_family=1):
         return self.sweep.shortlist(count, per_family=per_family)
 
+    def best_candidate(self):
+        """Return the analytically preferred candidate, composing stages for stagewise reports."""
+        if (
+            self.sweep.evaluation_metadata.get("search_space") == "stage_union"
+            and isinstance(self.backend, StagedBackend)
+        ):
+            from collections import defaultdict
+            import math
+            from .stage_tuning import assembled_candidate
+            from .stages import best_compatible, estimated_time
+
+            unique, plan_shapes, estimates = {}, {}, {}
+            for estimate in self.sweep.estimates:
+                if not estimate.accepted:
+                    continue
+                plan = self.backend.stage_plan(self.program, estimate.candidate).check()
+                shape = tuple((s.slot, s.direction) for s in plan.stages)
+                plan_shapes.setdefault(shape, plan)
+                for stage in plan.stages:
+                    score = estimated_time(estimate.cost, stage)
+                    if not math.isfinite(score) or score < 0:
+                        raise ValueError("stage ranking requires finite bound estimates")
+                    if stage.key not in unique or score < estimates[stage.key]:
+                        unique[stage.key], estimates[stage.key] = stage, score
+            if not unique:
+                raise ValueError("no legal analytical candidate")
+            pools = defaultdict(list)
+            for stage in unique.values():
+                pools[stage.slot].append(stage)
+            excluded: set[tuple[str, ...]] = set()
+            while True:
+                try:
+                    chosen = best_compatible(
+                        plan_shapes.values(), pools, estimates, excluded
+                    )
+                except RuntimeError as error:
+                    raise ValueError("no legal analytical candidate") from error
+                candidate = self.problem.canonical_candidate(
+                    assembled_candidate(chosen)
+                )
+                if self.problem.evaluate(candidate).accepted:
+                    return candidate
+                excluded.add(tuple(s.key for s in chosen))
+        selected = self.shortlist(1, per_family=0)
+        if not selected:
+            raise ValueError("no legal analytical candidate")
+        return selected[0].candidate
+
     def realize(self, candidate):
         key = self.problem.canonical_candidate(candidate).key
         if key not in self.implementations:
@@ -105,10 +153,7 @@ def analyze(
 def compile_report(report, *, candidate=None):
     """Compile an explicit candidate or the analytically preferred realization."""
     if candidate is None:
-        selected = report.shortlist(1, per_family=0)
-        if not selected:
-            raise ValueError("no legal analytical candidate")
-        candidate = selected[0].candidate
+        candidate = report.best_candidate()
     canonical = report.problem.canonical_candidate(candidate)
     estimate = next(
         (e for e in report.sweep.estimates if e.candidate.key == canonical.key),

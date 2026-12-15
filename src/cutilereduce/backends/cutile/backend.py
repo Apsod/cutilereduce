@@ -3,6 +3,7 @@
 from cutilereduce.planning.analysis import PlanningProblem
 from cutilereduce.planning.backend import BackendProgram, Implementation
 from cutilereduce.planning.primitives import (
+    ChunkedFrontierStage,
     FoldMode,
     FoldStage,
     MapFoldStage,
@@ -27,9 +28,15 @@ def _cutile_primitive_plan(program, forward, backward) -> PrimitivePlan:
     save_carrier = any(
         b.name == "saved_execution" for b in forward.implementation.buffers
     )
+    inner_set = set(program.spec.resolved_inner_axes)
     stages: list[PrimitiveStage] = []
     if len(f_stages) == 1:
         (f_stage,) = f_stages
+        f_inner_tiles = tuple(
+            (p.axis, p.tile)
+            for p in f_stage.effective_partitions
+            if p.axis in inner_set
+        )
         if f_stage.loop is None:
             fold_name = program.spec.fold_axes[0]
             fold_part = next(
@@ -52,6 +59,7 @@ def _cutile_primitive_plan(program, forward, backward) -> PrimitivePlan:
                     save_carrier=save_carrier,
                     direction="forward",
                     tiled_stage=f_stage,
+                    inner_tiles=f_inner_tiles,
                 )
             )
         else:
@@ -68,11 +76,17 @@ def _cutile_primitive_plan(program, forward, backward) -> PrimitivePlan:
                     save_carrier=save_carrier,
                     direction="forward",
                     tiled_stage=f_stage,
+                    inner_tiles=f_inner_tiles,
                 )
             )
     elif len(f_stages) == 2:
         stage0, stage1 = f_stages
         assert stage0.loop is not None
+        f_inner_tiles = tuple(
+            (p.axis, p.tile)
+            for p in stage0.effective_partitions
+            if p.axis in inner_set
+        )
         combine_attrs = dict(stage1.epilogue[0].attributes)
         partition_count = int(combine_attrs["partition_count"])
         is_scan = bool(combine_attrs["scan"])
@@ -89,6 +103,7 @@ def _cutile_primitive_plan(program, forward, backward) -> PrimitivePlan:
                 save_carrier=True,
                 direction="forward",
                 tiled_stage=stage0,
+                inner_tiles=f_inner_tiles,
             )
         )
         if is_scan:
@@ -130,7 +145,8 @@ def _cutile_primitive_plan(program, forward, backward) -> PrimitivePlan:
         raise NotImplementedError("unexpected forward CuTile stage count")
 
     if backward is not None:
-        embed_stage, final_stage = backward.implementation.stages
+        b_plan = backward.implementation
+        embed_stage = b_plan.stages[0]
         stages.append(
             MapStage(
                 name="embed_output_vjp",
@@ -141,66 +157,102 @@ def _cutile_primitive_plan(program, forward, backward) -> PrimitivePlan:
                 tiled_stage=embed_stage,
             )
         )
-        assert final_stage.loop is not None
-        loop_programs = next(
-            p.programs
-            for p in final_stage.effective_partitions
-            if p.axis == final_stage.loop.axis.axis
-        )
-        streamed_outputs = tuple(
-            StageOutput(
-                dict(op.attributes)["destination"],
-                op.inputs[0].signature.axes,
-                op.inputs[0].signature.dtype,
-                LocalLifetime.STREAMED,
-                CommitMode.STORE
-                if op.op == "store"
-                else CommitMode.ATOMIC_ADD_RELAXED,
+        if len(b_plan.stages) > 2 and any(
+            b.name == "frontier_chunk" for b in b_plan.buffers
+        ):
+            stage1 = b_plan.stages[1]
+            s1_attrs = dict(stage1.epilogue[0].attributes)
+            chunks_map = dict(s1_attrs["chunks"])
+            outer_axes = (*program.spec.batch_axes, *program.spec.fold_axes)
+            sizes_map = dict(forward.shape)
+            part_by_axis = {p.axis: p for p in stage1.effective_partitions}
+            chunk_axes = tuple(
+                ScheduledAxis(a, chunks_map[a], sizes_map[a]) for a in outer_axes
             )
-            for op in final_stage.loop.body
-            if op.op in {"store", "atomic_add_relaxed"}
-        )
-        persistent_outputs = tuple(
-            StageOutput(
-                dict(op.attributes)["destination"],
-                op.inputs[0].signature.axes,
-                op.inputs[0].signature.dtype,
-                LocalLifetime.PERSISTENT,
-                CommitMode.STORE
-                if op.op == "store"
-                else CommitMode.ATOMIC_ADD_RELAXED,
+            outer_tiles = tuple((a, part_by_axis[a].tile) for a in outer_axes)
+            b_inner_tiles = tuple(
+                (a, part_by_axis[a].tile) for a in s1_attrs["tiled_inner"]
             )
-            for op in final_stage.commits
-            if op.op in {"store", "atomic_add_relaxed"}
-        )
-        outputs = (*streamed_outputs, *persistent_outputs)
-        if program.requires_prefix:
             stages.append(
-                MapScanStage(
+                ChunkedFrontierStage(
                     name="map_finalize_map_vjp",
-                    region="map_finalize_map_vjp_accumulate",
-                    batch_axes=final_stage.parallel_axes,
-                    scan_axis=final_stage.loop.axis,
-                    partitions=loop_programs,
+                    region="map_finalize_map_vjp",
+                    chunk_axes=chunk_axes,
+                    outer_tiles=outer_tiles,
+                    inner_tiles=b_inner_tiles,
                     direction="backward",
-                    outputs=outputs,
-                    tiled_stage=final_stage,
+                    tiled_stages=b_plan.stages[1:],
                 )
             )
         else:
-            stages.append(
-                MapFoldStage(
-                    name="map_finalize_map_vjp",
-                    region="map_finalize_map_vjp",
-                    batch_axes=final_stage.parallel_axes,
-                    fold_axis=final_stage.loop.axis,
-                    mode=FoldMode.ONLINE,
-                    partitions=loop_programs,
-                    direction="backward",
-                    outputs=outputs,
-                    tiled_stage=final_stage,
-                )
+            final_stage = b_plan.stages[1]
+            assert final_stage.loop is not None
+            loop_programs = next(
+                p.programs
+                for p in final_stage.effective_partitions
+                if p.axis == final_stage.loop.axis.axis
             )
+            streamed_outputs = tuple(
+                StageOutput(
+                    dict(op.attributes)["destination"],
+                    op.inputs[0].signature.axes,
+                    op.inputs[0].signature.dtype,
+                    LocalLifetime.STREAMED,
+                    CommitMode.STORE
+                    if op.op == "store"
+                    else CommitMode.ATOMIC_ADD_RELAXED,
+                )
+                for op in final_stage.loop.body
+                if op.op in {"store", "atomic_add_relaxed"}
+            )
+            persistent_outputs = tuple(
+                StageOutput(
+                    dict(op.attributes)["destination"],
+                    op.inputs[0].signature.axes,
+                    op.inputs[0].signature.dtype,
+                    LocalLifetime.PERSISTENT,
+                    CommitMode.STORE
+                    if op.op == "store"
+                    else CommitMode.ATOMIC_ADD_RELAXED,
+                )
+                for op in final_stage.commits
+                if op.op in {"store", "atomic_add_relaxed"}
+            )
+            b_inner_tiles = tuple(
+                (p.axis, p.tile)
+                for p in final_stage.effective_partitions
+                if p.axis in inner_set
+            )
+            outputs = (*streamed_outputs, *persistent_outputs)
+            if program.requires_prefix:
+                stages.append(
+                    MapScanStage(
+                        name="map_finalize_map_vjp",
+                        region="map_finalize_map_vjp_accumulate",
+                        batch_axes=final_stage.parallel_axes,
+                        scan_axis=final_stage.loop.axis,
+                        partitions=loop_programs,
+                        direction="backward",
+                        outputs=outputs,
+                        tiled_stage=final_stage,
+                        inner_tiles=b_inner_tiles,
+                    )
+                )
+            else:
+                stages.append(
+                    MapFoldStage(
+                        name="map_finalize_map_vjp",
+                        region="map_finalize_map_vjp",
+                        batch_axes=final_stage.parallel_axes,
+                        fold_axis=final_stage.loop.axis,
+                        mode=FoldMode.ONLINE,
+                        partitions=loop_programs,
+                        direction="backward",
+                        outputs=outputs,
+                        tiled_stage=final_stage,
+                        inner_tiles=b_inner_tiles,
+                    )
+                )
     return PrimitivePlan(
         stages=tuple(stages),
         sizes=forward.shape,

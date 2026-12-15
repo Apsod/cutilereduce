@@ -30,7 +30,7 @@ from cutilereduce.backends.cutile.codegen import emit_cutile_source
 from cutilereduce.backends.cutile.schedule import specialize_cutile_schedule
 
 
-FIXED_TILES = {"h": 1, "l": 128, "g": 1, "r": 32}
+FIXED_TILES = {"h": 1, "l": 64, "g": 1, "r": 64}
 
 
 def _positive(value: str) -> int:

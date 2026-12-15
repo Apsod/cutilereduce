@@ -112,8 +112,17 @@ def namespace(prepared):
 
 def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
     """Describe the callable units shared by the current CPU/cuTile runtimes."""
+    from .analysis import tilable_inner_axes
+
     sizes, program = dict(prepared.sizes), prepared.program
-    p = parameter_values_from_sizes(program, sizes, candidate)
+    fwd_inner, bwd_inner = (
+        tilable_inner_axes(program)
+        if prepared.analytical_target.tile_inner_axes
+        else ((), ())
+    )
+    p = parameter_values_from_sizes(
+        program, sizes, candidate, fwd_inner=fwd_inner, bwd_inner=bwd_inner
+    )
     axes = (*program.spec.batch_axes, *program.spec.fold_axes)
 
     def signature(region, results=True):
@@ -137,7 +146,9 @@ def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
     )
     outputs = Artifact("outputs", signature(program.project_output))
     cotangents = Artifact("cotangents", outputs.representation)
-    forward_params = tuple((f"tile.{a}", p[f"tile.{a}"]) for a in axes)
+    forward_params = tuple((f"tile.{a}", p[f"tile.{a}"]) for a in axes) + tuple(
+        (f"tile.{a}", p[f"tile.{a}"]) for a in fwd_inner if p[f"tile.{a}"] < sizes[a]
+    )
     if candidate.family.startswith("partial"):
         forward_params += (("partition_count", p["partition_count"]),)
     forward = Stage(
@@ -197,31 +208,66 @@ def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
         candidate,
         ("embed_output_vjp",),
     )
-    final_params = tuple((f"backward_tile.{a}", p[f"backward_tile.{a}"]) for a in axes)
-    final_params += (
-        (
-            "loop_programs",
-            p["partition_count"] if program.requires_prefix else p["loop_programs"],
-        ),
+    is_chunked_frontier = p.get("backward_frontier", 1) == 2
+    final_params = tuple((f"backward_tile.{a}", p[f"backward_tile.{a}"]) for a in axes) + tuple(
+        (f"backward_tile.{a}", p[f"backward_tile.{a}"])
+        for a in bwd_inner
+        if is_chunked_frontier or p[f"backward_tile.{a}"] < sizes[a]
     )
+    if is_chunked_frontier:
+        from cutilereduce.ir.facts import build_chunked_frontier_plan
+
+        final_params += (("backward_frontier", 2),) + tuple(
+            (f"chunk.{a}", p[f"chunk.{a}"])
+            for a in axes
+            if p[f"chunk.{a}"] < sizes[a]
+        )
+        raw_bwd = program.map_finalize_map_vjp
+        bwd_globals = frozenset(
+            name for name, _ in raw_bwd.arguments if not name.startswith("prefix.")
+        )
+        cf_plan = build_chunked_frontier_plan(
+            raw_bwd, axes, bwd_inner, global_arguments=bwd_globals
+        )
+        cost_names = ("map_finalize_frontier", *(g.name for g in cf_plan.stage2_groups))
+        finalize_identity = (namespace_key, "finalize", "chunked_frontier", final_params)
+    else:
+        final_params += (
+            (
+                "loop_programs",
+                p["partition_count"] if program.requires_prefix else p["loop_programs"],
+            ),
+        )
+        cost_names = ("map_finalize_map_vjp",)
+        finalize_identity = (namespace_key, "finalize", candidate.loop_axis, final_params)
     finalize = Stage(
         "finalize",
         "backward",
-        (namespace_key, "finalize", candidate.loop_axis, final_params),
+        finalize_identity,
         (inputs, execution, accumulator, cotangents),
         (gradients,),
         final_params,
         candidate,
-        ("map_finalize_map_vjp",),
+        cost_names,
     )
     return StagedPlan((forward, embed, finalize), (inputs, cotangents)).check()
 
 
-def parameter_values_from_sizes(program, sizes, candidate):
+def parameter_values_from_sizes(
+    program, sizes, candidate, *, fwd_inner=(), bwd_inner=()
+):
     # Reuse canonical fallback semantics without constructing another planner.
     from types import SimpleNamespace
 
-    return parameter_values(SimpleNamespace(program=program, sizes=sizes), candidate)
+    return parameter_values(
+        SimpleNamespace(
+            program=program,
+            sizes=sizes,
+            forward_tilable_inner_axes=fwd_inner,
+            backward_tilable_inner_axes=bwd_inner,
+        ),
+        candidate,
+    )
 
 
 def stage_candidates(problem, parameter_domains=None):
@@ -230,21 +276,27 @@ def stage_candidates(problem, parameter_domains=None):
         parameter_domains or {}
     )
     axes = (*problem.program.spec.batch_axes, *problem.program.spec.fold_axes)
-    full = {f"tile.{a}": (problem.sizes[a],) for a in axes}
+    fwd_inner = problem.forward_tilable_inner_axes
+    bwd_inner = problem.backward_tilable_inner_axes
+    fwd_axes = (*axes, *fwd_inner)
+    full = {f"tile.{a}": (problem.sizes[a],) for a in fwd_axes}
     backward_domains = {
         k: v for k, v in domains.items() if not k.startswith("embed_tile.")
     }
     forward_domains = {
         k: v
         for k, v in domains.items()
-        if not k.startswith(("backward_tile.", "embed_tile.")) and k != "loop_programs"
+        if not k.startswith(("backward_tile.", "embed_tile.", "chunk."))
+        and k not in {"loop_programs", "backward_frontier"}
     }
     # Obtain the backend's standard tile domains from its forward generator.
     # This visits forward geometry once and does not repeat backward domains.
-    tile_domains = {a: set() for a in axes}
+    tile_domains = {a: set() for a in fwd_axes}
     for c in problem.candidates(backward=False, parameter_domains=forward_domains):
-        for a in axes:
-            tile_domains[a].add(dict(c.parameters)[f"tile.{a}"])
+        c_params = dict(c.parameters)
+        for a in fwd_axes:
+            if f"tile.{a}" in c_params:
+                tile_domains[a].add(c_params[f"tile.{a}"])
         if (
             not problem.program.requires_prefix
             or c.family == "partial_scan_checkpoints"
@@ -269,28 +321,44 @@ def stage_candidates(problem, parameter_domains=None):
             yield ScheduleCandidate(
                 c.family, tuple(sorted(baseline.items())), True, loop
             )
-    for a in axes:
+    for a in fwd_axes:
         backward_domains[f"tile.{a}"] = (
             (max(tile_domains[a]),) if tile_domains[a] else full[f"tile.{a}"]
         )
-        backward_domains.setdefault(
-            f"backward_tile.{a}", tuple(sorted(tile_domains[a]))
-        )
+        if a in axes or a in bwd_inner:
+            backward_domains.setdefault(
+                f"backward_tile.{a}",
+                tuple(sorted(tile_domains[a])) if tile_domains[a] else full[f"tile.{a}"],
+            )
+    for a in bwd_inner:
+        if a not in fwd_axes:
+            backward_domains.setdefault(
+                f"backward_tile.{a}", problem._default_inner_tile_domain(a)
+            )
     for a in problem.program.spec.batch_axes:
         backward_domains[f"embed_tile.{a}"] = (
             (domains[f"embed_tile.{a}"][0],)
             if f"embed_tile.{a}" in domains
             else backward_domains[f"tile.{a}"]
         )
+    if not problem.program.requires_prefix and "partition_count" not in backward_domains:
+        backward_domains["partition_count"] = (1,)
     yield from problem.candidates(backward=True, parameter_domains=backward_domains)
     if not problem.target.embed_full_extent:
         embed_domains = {
-            f"{prefix}.{a}": (max(tile_domains[a]),)
+            f"tile.{a}": (max(tile_domains[a]),)
             if tile_domains[a]
             else full[f"tile.{a}"]
-            for prefix in ("tile", "backward_tile")
-            for a in axes
+            for a in fwd_axes
         }
+        for a in (*axes, *bwd_inner):
+            embed_domains[f"backward_tile.{a}"] = (
+                (max(tile_domains[a]),)
+                if a in tile_domains and tile_domains[a]
+                else (problem._default_inner_tile_domain(a)[0],)
+                if a in bwd_inner
+                else full[f"tile.{a}"]
+            )
         for name, choices in domains.items():
             if name.startswith("embed_tile."):
                 embed_domains[name] = choices
@@ -299,6 +367,8 @@ def stage_candidates(problem, parameter_domains=None):
                 "partition_count",
             ):
                 embed_domains[name] = (choices[0],)
+        if problem.supports_chunked_frontier:
+            embed_domains["backward_frontier"] = (1,)
         for a in problem.program.spec.batch_axes:
             embed_domains.setdefault(f"embed_tile.{a}", tuple(sorted(tile_domains[a])))
         yield from problem.candidates(backward=True, parameter_domains=embed_domains)

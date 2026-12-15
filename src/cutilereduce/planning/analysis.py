@@ -58,6 +58,8 @@ class BackendModel:
     fuse_online_projection: bool = False
     embed_full_extent: bool = True
     max_partitions: int | None = None
+    tile_inner_axes: bool = False
+    supports_chunked_frontier: bool = False
     region_transform: Callable | None = field(default=None, repr=False, compare=False)
     realization_factory: Callable | None = field(default=None, repr=False, compare=False)
     extra_parameter_domains: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
@@ -124,6 +126,12 @@ class StageCost:
     memory_seconds: Any = 0
     dispatch_seconds: Any = 0
     cache_penalty_seconds: Any = 0
+    streamed_read_bytes: Any = 0
+    streamed_tile_bytes: Any = 0
+    persistent_tile_bytes: Any = 0
+    unique_read_bytes: Any = 0
+    unique_write_bytes: Any = 0
+    scratch_bytes: Any = 0
     invocations: tuple[RegionInvocation, ...] = ()
     accounting_domain: ScheduleDomain | None = None
 
@@ -270,7 +278,9 @@ class AnalyticalSweep:
 
 def estimate_execution_stage(target, name, direction, work, reads=0, writes=0, atomics=0,
                              resident=0, allocated=0, tasks=1, steps=1,
-                             invocations=(), domain=None):
+                             invocations=(), domain=None, *,
+                             streamed_reads=0, streamed_tile_bytes=0, persistent_tile_bytes=0,
+                             unique_read_bytes=0, unique_write_bytes=0, scratch_bytes=0):
     """Apply shared throughput rules and optional physical-stage refinements."""
     scalar = work.arithmetic + work.comparisons + work.conversions + work.reduction_ops + work.scan_ops
     utilization = sym.Min(1, sym.sympify(tasks) / target.workers)
@@ -280,10 +290,77 @@ def estimate_execution_stage(target, name, direction, work, reads=0, writes=0, a
     memory = (reads + writes + atomics * target.atomic_weight) / target.bytes_per_second
     time = sym.Max(compute, memory) / utilization + target.launch_seconds
     stage = StageCost(name, direction, work, reads, writes, atomics,
-                      resident, allocated, tasks, steps, time, invocations=invocations, accounting_domain=domain)
+                      resident, allocated, tasks, steps, time,
+                      streamed_read_bytes=streamed_reads,
+                      streamed_tile_bytes=streamed_tile_bytes,
+                      persistent_tile_bytes=persistent_tile_bytes,
+                      unique_read_bytes=unique_read_bytes,
+                      unique_write_bytes=unique_write_bytes,
+                      scratch_bytes=scratch_bytes,
+                      invocations=invocations, accounting_domain=domain)
     if target.stage_estimator is not None:
         stage = target.stage_estimator(stage)
     return stage
+
+
+def tilable_inner_axes(program: FoldProgram) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(forward_inner_axes, backward_inner_axes)`` eligible for Phase-1 tiling."""
+    from cutilereduce.ir.facts import inner_axis_roles
+
+    inner = program.spec.resolved_inner_axes
+    if not inner:
+        return (), ()
+    fwd_globals = frozenset(program.spec.inputs)
+    fwd_combine_roles = inner_axis_roles(
+        program.map_fold_combine, inner, global_arguments=fwd_globals
+    )
+    fwd_full_roles = inner_axis_roles(
+        program.map_fold, inner, global_arguments=fwd_globals
+    )
+    fwd_inner = tuple(
+        a
+        for a in inner
+        if fwd_combine_roles.get(a) == "reduce_only"
+        and fwd_full_roles.get(a) == "reduce_only"
+    )
+    bwd_region = (
+        program.map_finalize_map_vjp_accumulate
+        if program.requires_prefix
+        else program.map_finalize_map_vjp
+    )
+    if bwd_region is None:
+        return fwd_inner, ()
+    bwd_globals = frozenset(
+        name for name, _ in bwd_region.arguments if not name.startswith("prefix.")
+    )
+    bwd_roles = inner_axis_roles(bwd_region, inner, global_arguments=bwd_globals)
+    bwd_inner = tuple(
+        a for a in inner if bwd_roles.get(a) in {"reduce_only", "reduce_and_free"}
+    )
+    return fwd_inner, bwd_inner
+
+
+def supports_chunked_frontier(program: FoldProgram) -> bool:
+    """Return True if ``program`` can lower backward to a 2-stage chunked-frontier schedule."""
+    if program.requires_prefix or program.map_finalize_map_vjp is None:
+        return False
+    _, bwd_inner = tilable_inner_axes(program)
+    if not bwd_inner:
+        return False
+    from cutilereduce.ir.facts import build_chunked_frontier_plan
+
+    region = program.map_finalize_map_vjp
+    outer_axes = (*program.spec.batch_axes, *program.spec.fold_axes)
+    bwd_globals = frozenset(
+        name for name, _ in region.arguments if not name.startswith("prefix.")
+    )
+    try:
+        build_chunked_frontier_plan(
+            region, outer_axes, bwd_inner, global_arguments=bwd_globals
+        )
+    except ValueError:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -336,6 +413,72 @@ class PlanningProblem:
             self._region_bindings[key] = self.regions[name].subs(dimensions)
         return self._region_bindings[key]
 
+    @cached_property
+    def _tilable_inner(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if not self.target.tile_inner_axes:
+            return (), ()
+        return tilable_inner_axes(self.program)
+
+    @property
+    def forward_tilable_inner_axes(self) -> tuple[str, ...]:
+        return self._tilable_inner[0]
+
+    @property
+    def backward_tilable_inner_axes(self) -> tuple[str, ...]:
+        return self._tilable_inner[1]
+
+    @cached_property
+    def supports_chunked_frontier(self) -> bool:
+        return (
+            self.target.supports_chunked_frontier
+            and self.target.tile_inner_axes
+            and supports_chunked_frontier(self.program)
+        )
+
+    @cached_property
+    def _chunked_frontier_cache(self):
+        return {}
+
+    def chunked_frontier_bundle(self, region_name: str, tiled_inner: tuple[str, ...]):
+        """Return cached ``(plan, p1_region, s2_regions, p1_cost, s2_costs, p1_facts, s2_facts)``."""
+        key = (region_name, tiled_inner)
+        if key not in self._chunked_frontier_cache:
+            from cutilereduce.ir.facts import (
+                analyze_region_facts,
+                build_chunked_frontier_plan,
+                extract_chunked_frontier_subregions,
+            )
+
+            raw_region = getattr(self.program, region_name)
+            region = (
+                self.target.region_transform(raw_region)
+                if self.target.region_transform is not None
+                else raw_region
+            )
+            outer_axes = (*self.program.spec.batch_axes, *self.program.spec.fold_axes)
+            globals_set = frozenset(
+                name for name, _ in region.arguments if not name.startswith("prefix.")
+            )
+            plan = build_chunked_frontier_plan(
+                region, outer_axes, tiled_inner, global_arguments=globals_set
+            )
+            p1_region, s2_regions = extract_chunked_frontier_subregions(region, plan)
+            analyzer = self.target.region_analyzer or analyze_region
+            p1_cost = analyzer(p1_region)
+            s2_costs = {name: analyzer(reg) for name, reg in s2_regions.items()}
+            p1_facts = analyze_region_facts(p1_region)
+            s2_facts = {name: analyze_region_facts(reg) for name, reg in s2_regions.items()}
+            self._chunked_frontier_cache[key] = (
+                plan,
+                p1_region,
+                s2_regions,
+                p1_cost,
+                s2_costs,
+                p1_facts,
+                s2_facts,
+            )
+        return self._chunked_frontier_cache[key]
+
     def validate_candidate(self, candidate):
         candidate = self.canonical_candidate(candidate)
         self._validate_schedule(candidate.family, dict(candidate.parameters),
@@ -363,12 +506,30 @@ class PlanningProblem:
         allowed = ({"partition_count", "loop_programs"}
                    | {f"{prefix}.{a}" for prefix in ("tile", "backward_tile")
                       for a in (*self.program.spec.batch_axes, axis)}
+                   | {f"tile.{a}" for a in self.forward_tilable_inner_axes}
+                   | {f"backward_tile.{a}" for a in self.backward_tilable_inner_axes}
                    | {f"embed_tile.{a}" for a in self.program.spec.batch_axes}
                    | set(self.target.extra_parameter_domains))
+        if self.supports_chunked_frontier:
+            allowed |= {"backward_frontier"} | {
+                f"chunk.{a}" for a in (*self.program.spec.batch_axes, axis)
+            }
         if set(p) - allowed:
             raise ValueError(f"unknown schedule parameters: {sorted(set(p) - allowed)}")
         if any(isinstance(v, (int, float)) and (v <= 0 or not math.isfinite(v)) for v in p.values()):
             raise ValueError("schedule parameters must be positive")
+        bwd_frontier = p.get("backward_frontier", 1)
+        if isinstance(bwd_frontier, int) and bwd_frontier not in (1, 2):
+            raise ValueError("backward_frontier must be 1 (single-kernel) or 2 (chunked-frontier)")
+        if bwd_frontier == 2:
+            if not backward:
+                raise ValueError("backward_frontier=2 requires backward=True")
+            if self.program.requires_prefix:
+                raise NotImplementedError("chunked-frontier backward does not support ordered prefixes")
+            if isinstance(p.get("loop_programs"), int) and p["loop_programs"] != 1:
+                raise ValueError("chunked-frontier backward does not use loop_programs > 1")
+        elif any(k.startswith("chunk.") for k in p):
+            raise ValueError("chunk.<axis> parameters require backward_frontier=2")
         if self.target.power_of_two_tiles:
             for name, value in p.items():
                 if name.startswith(("tile.", "backward_tile.", "embed_tile.")) and isinstance(value, int):
@@ -377,6 +538,18 @@ class PlanningProblem:
                     logical = name.split(".", 1)[1]
                     if logical in self.sizes and value > self.sizes[logical]:
                         raise ValueError("physical tile exceeds logical extent")
+        if bwd_frontier == 2:
+            for a in (*self.program.spec.batch_axes, axis):
+                cval = p.get(f"chunk.{a}")
+                if isinstance(cval, int):
+                    if a in self.sizes and cval > self.sizes[a]:
+                        raise ValueError(f"chunk.{a} exceeds logical extent")
+                    bt_val = p.get(f"backward_tile.{a}", p.get(f"tile.{a}"))
+                    if isinstance(bt_val, int):
+                        if cval < bt_val:
+                            raise ValueError(f"chunk.{a} must be at least backward_tile.{a}")
+                        if (a not in self.sizes or cval < self.sizes[a]) and cval % bt_val != 0:
+                            raise ValueError(f"chunk.{a} must be a multiple of backward_tile.{a}")
         if self.target.max_partitions is not None and p.get("partition_count", 1) > self.target.max_partitions:
             raise ValueError("fold partition count exceeds backend capability")
         if self.program.requires_prefix and "loop_programs" in p:
@@ -391,6 +564,7 @@ class PlanningProblem:
         """Return symbolic costs via canonical PrimitivePlan, accepting partial bindings."""
         from .execution_cost import analyze_primitive_plan
         from .primitives import (
+            ChunkedFrontierStage,
             FoldMode,
             FoldStage,
             MapFoldStage,
@@ -426,6 +600,11 @@ class PlanningProblem:
         fuse_epilogue = self.target.fuse_online_projection and not is_partitioned
         epilogue = "project_output" if fuse_epilogue else None
 
+        fwd_inner_tiles = tuple(
+            (a, sym.Min(n[a], p[f"tile.{a}"]))
+            for a in self.forward_tilable_inner_axes
+            if f"tile.{a}" in p and p[f"tile.{a}"] != n[a]
+        )
         stages = [
             MapFoldStage(
                 name="map_fold_online" if epilogue is not None else "map_fold",
@@ -438,6 +617,7 @@ class PlanningProblem:
                 epilogue_region=epilogue,
                 save_carrier=(backward and not is_partitioned) or epilogue is None,
                 direction="forward",
+                inner_tiles=fwd_inner_tiles,
             )
         ]
         if is_partitioned:
@@ -471,10 +651,33 @@ class PlanningProblem:
             b_batch = tuple(ScheduledAxis(a, btiles[a], n[a]) for a in tiles if a != loop_axis)
             b_loop = ScheduledAxis(loop_axis, btiles[loop_axis], n[loop_axis])
             loop_programs = partitions if self.program.requires_prefix else p.get("loop_programs", 1)
-            if self.program.requires_prefix:
-                stages.append(MapScanStage("map_finalize_map_vjp", "map_finalize_map_vjp_accumulate", b_batch, b_loop, partitions=loop_programs))
+            bwd_inner_tiles = tuple(
+                (a, sym.Min(n[a], p.get(f"backward_tile.{a}", p.get(f"tile.{a}", n[a]) if a in self.forward_tilable_inner_axes else n[a])))
+                for a in self.backward_tilable_inner_axes
+                if p.get("backward_frontier", 1) == 2
+                or f"backward_tile.{a}" in p
+                or (a in self.forward_tilable_inner_axes and f"tile.{a}" in p)
+            )
+            if p.get("backward_frontier", 1) == 2:
+                outer_axes = (*self.program.spec.batch_axes, axis)
+                chunk_axes = tuple(
+                    ScheduledAxis(a, sym.Min(n[a], p.get(f"chunk.{a}", n[a])), n[a])
+                    for a in outer_axes
+                )
+                stages.append(
+                    ChunkedFrontierStage(
+                        name="map_finalize_map_vjp",
+                        region="map_finalize_map_vjp",
+                        chunk_axes=chunk_axes,
+                        outer_tiles=tuple((a, btiles[a]) for a in outer_axes),
+                        inner_tiles=bwd_inner_tiles,
+                        direction="backward",
+                    )
+                )
+            elif self.program.requires_prefix:
+                stages.append(MapScanStage("map_finalize_map_vjp", "map_finalize_map_vjp_accumulate", b_batch, b_loop, partitions=loop_programs, inner_tiles=bwd_inner_tiles))
             else:
-                stages.append(MapFoldStage("map_finalize_map_vjp", "map_finalize_map_vjp", b_batch, b_loop, mode=FoldMode.ONLINE, partitions=loop_programs, direction="backward"))
+                stages.append(MapFoldStage("map_finalize_map_vjp", "map_finalize_map_vjp", b_batch, b_loop, mode=FoldMode.ONLINE, partitions=loop_programs, direction="backward", inner_tiles=bwd_inner_tiles))
 
         convention = (
             "CPU realization-aware heuristic"
@@ -491,13 +694,38 @@ class PlanningProblem:
         p = dict(candidate.parameters)
         if p.get("partition_count") == 1 and not candidate.family.startswith("partial"):
             p.pop("partition_count")
+        if p.get("backward_frontier") == 1:
+            p.pop("backward_frontier")
+        is_chunked = p.get("backward_frontier") == 2
         if p.get("loop_programs") == 1 and not self.program.requires_prefix:
             p.pop("loop_programs")
+        if is_chunked:
+            for axis in (*self.program.spec.batch_axes, *self.program.spec.fold_axes):
+                if axis in self.sizes and p.get(f"chunk.{axis}") == self.sizes[axis]:
+                    p.pop(f"chunk.{axis}", None)
         for axis in (*self.program.spec.batch_axes, *self.program.spec.fold_axes):
             for prefix in ("backward_tile", "embed_tile"):
                 if p.get(f"{prefix}.{axis}") == p.get(f"tile.{axis}"):
                     p.pop(f"{prefix}.{axis}", None)
-        loop = (candidate.loop_axis or self.program.spec.fold_axes[0]) if candidate.backward else None
+        fwd_inner = self.forward_tilable_inner_axes
+        bwd_inner = self.backward_tilable_inner_axes
+        for axis in fwd_inner:
+            if axis in self.sizes and p.get(f"tile.{axis}") == self.sizes[axis]:
+                p.pop(f"tile.{axis}", None)
+        for axis in bwd_inner:
+            default_bwd = (
+                p.get(f"tile.{axis}", self.sizes.get(axis))
+                if axis in fwd_inner
+                else self.sizes.get(axis)
+            )
+            if default_bwd is not None and p.get(f"backward_tile.{axis}") == default_bwd:
+                p.pop(f"backward_tile.{axis}", None)
+        if not candidate.backward:
+            loop = None
+        elif is_chunked:
+            loop = self.program.spec.fold_axes[0]
+        else:
+            loop = candidate.loop_axis or self.program.spec.fold_axes[0]
         return ScheduleCandidate(candidate.family, tuple(sorted(p.items())), candidate.backward, loop)
 
     def evaluate(self, candidate: ScheduleCandidate, *, realize=True) -> CandidateEstimate:
@@ -533,7 +761,7 @@ class PlanningProblem:
         from cutilereduce.core.poly import Polynomial, mono, polynomial_upper_bound
         if set(self.sizes) != set(self.program.spec.axes):
             raise ValueError("tile bounds require every logical size")
-        axes = (*self.program.spec.batch_axes, *self.program.spec.fold_axes)
+        axes = (*self.program.spec.batch_axes, *self.program.spec.fold_axes, *self.forward_tilable_inner_axes)
         limit = self.target.max_resident_bytes
         if limit is None:
             return {axis: self.sizes[axis] for axis in axes}
@@ -548,6 +776,33 @@ class PlanningProblem:
                                             {f"tile.{a}": 1 for a in axes if a != axis})
             result[axis] = self.sizes[axis] if bound is None else min(self.sizes[axis], bound)
         return result
+
+    def _default_inner_tile_domain(self, axis: str, bound: int | None = None) -> tuple[int, ...]:
+        size = self.sizes[axis]
+        limit = size if bound is None else min(size, bound)
+        max_choice = max(self.target.tile_choices)
+        is_pow2 = size & (size - 1) == 0
+        if (
+            (not self.target.power_of_two_tiles or is_pow2)
+            and size <= max_choice
+            and size <= limit
+        ):
+            return (size,)
+        if self.target.power_of_two_tiles:
+            choices = tuple(
+                sorted(
+                    {
+                        t
+                        for t in self.target.tile_choices
+                        if t & (t - 1) == 0 and t <= limit
+                    }
+                )
+            )
+            if not choices:
+                p2 = 1 << (limit.bit_length() - 1)
+                return (p2,)
+            return choices
+        return tuple(sorted({min(limit, t) for t in self.target.tile_choices} | {limit}))
 
     def candidates(self, *, backward=False, max_candidates=1_000_000, parameter_domains=None):
         """Search independent forward/backward tiles with a deterministic budget.
@@ -567,6 +822,10 @@ class PlanningProblem:
                for values in parameter_domains.values()):
             raise ValueError("parameter domains must contain positive integers")
         axes = (*self.program.spec.batch_axes, *self.program.spec.fold_axes)
+        fwd_inner = self.forward_tilable_inner_axes
+        bwd_inner = self.backward_tilable_inner_axes
+        fwd_axes = (*axes, *fwd_inner)
+        bwd_axes = (*axes, *bwd_inner)
         domains = []
         bounds = self.tile_domain_bounds()
         for axis in axes:
@@ -578,19 +837,83 @@ class PlanningProblem:
                 values = tuple(sorted({min(size, t) for t in self.target.tile_choices} | {size}))
             values = parameter_domains.pop(f"tile.{axis}", values)
             domains.append(tuple(v for v in values if v <= bounds[axis]))
+        for axis in fwd_inner:
+            default_vals = self._default_inner_tile_domain(axis, bounds.get(axis))
+            values = parameter_domains.pop(f"tile.{axis}", default_vals)
+            domains.append(tuple(v for v in values if v <= bounds.get(axis, self.sizes[axis])))
         families = [f for f in self.schedule_space.forward
                     if f.name in self.target.forward_families
                     and (not backward or not self.program.requires_prefix or f.name == "partial_scan_checkpoints")]
         allowed_domains = ({"partition_count", "loop_programs"}
-                           | {f"backward_tile.{a}" for a in axes}
+                           | {f"backward_tile.{a}" for a in bwd_axes}
                            | {f"embed_tile.{a}" for a in self.program.spec.batch_axes}
                            | set(self.target.extra_parameter_domains))
+        if self.supports_chunked_frontier:
+            allowed_domains |= {"backward_frontier"} | {f"chunk.{a}" for a in axes}
         if set(parameter_domains) - allowed_domains:
             raise ValueError(f"unknown parameter domains: {sorted(set(parameter_domains) - allowed_domains)}")
+        explicit_frontier = parameter_domains.pop("backward_frontier", None)
+        explicit_chunks = {
+            a: parameter_domains.pop(f"chunk.{a}")
+            for a in axes
+            if f"chunk.{a}" in parameter_domains
+        }
+        if backward and self.supports_chunked_frontier:
+            frontier_modes = (
+                tuple(explicit_frontier)
+                if explicit_frontier is not None
+                else ((2,) if explicit_chunks else (1, 2))
+            )
+        else:
+            frontier_modes = (
+                tuple(explicit_frontier) if explicit_frontier is not None else (1,)
+            )
+        free_chunk_axes: set[str] = set()
+        if 2 in frontier_modes and backward and self.supports_chunked_frontier:
+            cf_plan = self.chunked_frontier_bundle(
+                "map_finalize_map_vjp", self.backward_tilable_inner_axes
+            )[0]
+            if cf_plan.stage2_groups:
+                free_chunk_axes = set(cf_plan.stage2_groups[0].grid_outer_axes)
+                for grp in cf_plan.stage2_groups[1:]:
+                    free_chunk_axes &= set(grp.grid_outer_axes)
+
+        def default_chunk_domain(axis: str, bt_val: int) -> tuple[int, ...]:
+            size = self.sizes[axis]
+            if axis in explicit_chunks:
+                return tuple(
+                    c
+                    for c in explicit_chunks[axis]
+                    if bt_val <= c <= size and (c == size or c % bt_val == 0)
+                )
+            if axis in free_chunk_axes:
+                return tuple(sorted({min(bt_val, size), size}))
+            # Compact geometric ladder of power-of-two multiples of bt_val up to size.
+            cands: list[int] = []
+            c = max(bt_val, 128)
+            if c % bt_val != 0:
+                c = ((c + bt_val - 1) // bt_val) * bt_val
+            while c < size:
+                cands.append(c)
+                c *= 2
+            if len(cands) > 4:
+                step = max(1, len(cands) // 4)
+                cands = cands[::step][:4]
+            cands.append(size)
+            return tuple(sorted(set(cands)))
         backward_domains = []
         if backward and not self.program.requires_prefix:
-            for axis, domain in zip(axes, domains, strict=True):
+            for axis, domain in zip(axes, domains[:len(axes)], strict=True):
                 backward_domains.append(tuple(parameter_domains.pop(f"backward_tile.{axis}", domain)))
+            for axis in bwd_inner:
+                if axis in fwd_inner:
+                    default_bwd = domains[fwd_axes.index(axis)]
+                else:
+                    default_bwd = self._default_inner_tile_domain(axis)
+                backward_domains.append(tuple(parameter_domains.pop(f"backward_tile.{axis}", default_bwd)))
+        elif backward and bwd_inner:
+            for axis in bwd_inner:
+                parameter_domains.pop(f"backward_tile.{axis}", None)
         forward_count = math.prod(map(len, domains))
         backward_count = math.prod(map(len, backward_domains))
 
@@ -611,28 +934,93 @@ class PlanningProblem:
                     for offset in offsets
                     for i in range(forward_count))
         for values, backward_values in pairings:
-            params = {f"tile.{axis}": value for axis, value in zip(axes, values, strict=True)}
+            params = {f"tile.{axis}": value for axis, value in zip(fwd_axes, values, strict=True)}
             params.update({f"backward_tile.{axis}": value
-                           for axis, value in zip(axes, backward_values, strict=False)})
+                           for axis, value in zip(bwd_axes, backward_values, strict=False)})
             for plan in families:
-                partitions = (tuple(sorted({1, min(self.sizes[axes[-1]], self.target.workers)}))
-                              if plan.name.startswith("partial") else (1,))
+                if plan.name.startswith("partial"):
+                    if "partition_count" in parameter_domains:
+                        partitions = tuple(parameter_domains["partition_count"])
+                    else:
+                        fold_ax = axes[-1]
+                        fold_tiles = (
+                            self.sizes[fold_ax] + params[f"tile.{fold_ax}"] - 1
+                        ) // params[f"tile.{fold_ax}"]
+                        max_p = min(
+                            fold_tiles,
+                            self.target.max_partitions or fold_tiles,
+                        )
+                        p_set = {1, min(max_p, self.target.workers)}
+                        for cand_p in (4, 16, 64, 128):
+                            if cand_p <= max_p:
+                                p_set.add(cand_p)
+                        if max_p <= 2 * self.target.workers:
+                            p_set.add(max_p)
+                        partitions = tuple(sorted(p_set))
+                else:
+                    partitions = (1,)
                 loops = (axes[-1],) if self.program.requires_prefix or not backward else axes
                 for partition in partitions:
-                    for loop in loops:
-                        extra_domains = parameter_domains | ({"loop_programs": (1, min(self.target.workers, self.sizes[loop]))}
-                                                              if backward and not self.program.requires_prefix and "loop_programs" not in parameter_domains else {})
-                        keys = tuple(extra_domains)
-                        for extra_values in cartesian_product(*extra_domains.values()):
-                            overrides = dict(zip(keys, extra_values, strict=True))
-                            candidate = ScheduleCandidate(plan.name, tuple(sorted((params | {"partition_count": partition} | overrides).items())), backward, loop)
-                            if candidate.key in seen:
+                    for fmode in frontier_modes:
+                        if fmode == 2:
+                            chunk_grids = [
+                                default_chunk_domain(
+                                    a, params.get(f"backward_tile.{a}", params[f"tile.{a}"])
+                                )
+                                for a in axes
+                            ]
+                            if any(not g for g in chunk_grids):
                                 continue
-                            seen.add(candidate.key)
-                            if count >= max_candidates:
-                                return
-                            count += 1
-                            yield candidate
+                            extra_keys = tuple(parameter_domains)
+                            for extra_values in cartesian_product(*parameter_domains.values()):
+                                overrides = dict(zip(extra_keys, extra_values, strict=True))
+                                for chunk_vals in cartesian_product(*chunk_grids):
+                                    c_overrides = {
+                                        "backward_frontier": 2,
+                                        **{
+                                            f"chunk.{a}": cv
+                                            for a, cv in zip(axes, chunk_vals, strict=True)
+                                        },
+                                    }
+                                    candidate = self.canonical_candidate(
+                                        ScheduleCandidate(
+                                            plan.name,
+                                            tuple(
+                                                sorted(
+                                                    (
+                                                        params
+                                                        | {"partition_count": partition}
+                                                        | overrides
+                                                        | c_overrides
+                                                    ).items()
+                                                )
+                                            ),
+                                            backward,
+                                            axes[-1],
+                                        )
+                                    )
+                                    if candidate.key in seen:
+                                        continue
+                                    seen.add(candidate.key)
+                                    if count >= max_candidates:
+                                        return
+                                    count += 1
+                                    yield candidate
+                            continue
+                        for loop in loops:
+                            extra_domains = parameter_domains | ({"loop_programs": (1, min(self.target.workers, self.sizes[loop]))}
+                                                                  if backward and not self.program.requires_prefix and "loop_programs" not in parameter_domains else {})
+                            keys = tuple(extra_domains)
+                            for extra_values in cartesian_product(*extra_domains.values()):
+                                overrides = dict(zip(keys, extra_values, strict=True))
+                                candidate = ScheduleCandidate(plan.name, tuple(sorted((params | {"partition_count": partition} | overrides).items())), backward, loop)
+                                if candidate.key in seen:
+                                    continue
+                                seen.add(candidate.key)
+                                if count >= max_candidates:
+                                    return
+                                count += 1
+                                yield candidate
 
     @cached_property
     def _prepared_batches(self):

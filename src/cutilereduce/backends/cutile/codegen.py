@@ -5,6 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 from cutilereduce.ir.core import TensorRegion
+from cutilereduce.ir.facts import (
+    InnerAxisPlan,
+    build_chunked_frontier_plan,
+    build_inner_axis_plan,
+)
 from cutilereduce.compiler.operator import FoldProgram
 from cutilereduce.ir.passes import (
     CompoundIntervalGuard,
@@ -25,6 +30,7 @@ from cutilereduce.planning.ssa import (
 from .regions import (
     _CT_DTYPE,
     _eligible_mma_accumulator_results,
+    _emit_phase2_group,
     _emit_region,
     _identifier,
     _literal,
@@ -89,17 +95,47 @@ def _physical_valid_lines(
 _CT_GUARD_OPS = {"lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}
 
 
-def _is_full_domain(stage: TiledStage) -> bool:
-    """Return True when every tiled axis divides its logical extent evenly."""
-    return all(
-        partition.extent % partition.tile == 0
-        for partition in stage.effective_partitions
+def _tiled_inner_axes(problem: FoldProgram, stage: TiledStage) -> tuple[str, ...]:
+    inner_set = set(problem.spec.resolved_inner_axes)
+    return tuple(
+        p.axis
+        for p in stage.effective_partitions
+        if p.axis in inner_set and p.tile < p.extent
     )
 
 
-def _specialize_stage_region(region: TensorRegion, stage: TiledStage) -> TensorRegion:
+def _outer_coord_axes_for_plan(
+    region: TensorRegion,
+    inner_plan: InnerAxisPlan,
+    tiles: dict[str, int],
+    inner_axes: set[str],
+) -> tuple[str, ...]:
+    tiled_args = set(inner_plan.tiled_arguments)
+    axes: list[str] = []
+    for arg_name, node_id in region.arguments:
+        if arg_name not in tiled_args:
+            continue
+        for axis in region.nodes[node_id].axes:
+            if axis in tiles and axis not in inner_axes and axis not in axes:
+                axes.append(axis)
+    return tuple(axes)
+
+
+def _is_full_domain(stage: TiledStage, problem: FoldProgram | None = None) -> bool:
+    """Return True when every tiled outer axis divides its logical extent evenly."""
+    inner_set = set(problem.spec.resolved_inner_axes) if problem is not None else set()
+    return all(
+        partition.extent % partition.tile == 0
+        for partition in stage.effective_partitions
+        if partition.axis not in inner_set
+    )
+
+
+def _specialize_stage_region(
+    region: TensorRegion, stage: TiledStage, problem: FoldProgram | None = None
+) -> TensorRegion:
     region = realize_contraction_precision(region)
-    if _is_full_domain(stage):
+    if _is_full_domain(stage, problem):
         region = specialize_full_domain(region)
     return region
 
@@ -300,12 +336,41 @@ def _emit_full_forward_source(
     ):
         raise NotImplementedError("FoldMode.FULL emission expects one map_fold stage")
     regions = {
-        "map_fold": _specialize_stage_region(problem.map_fold, stage),
+        "map_fold": _specialize_stage_region(problem.map_fold, stage, problem),
         "project_output": problem.project_output,
     }
     tiles = {partition.axis: partition.tile for partition in stage.effective_partitions}
+    tiled_inner = _tiled_inner_axes(problem, stage)
+    inner_set = set(problem.spec.resolved_inner_axes)
+    inner_plan = (
+        build_inner_axis_plan(
+            regions["map_fold"],
+            tiled_inner,
+            global_arguments=frozenset(b.name for b in stage.bindings),
+        )
+        if tiled_inner
+        else None
+    )
+    if inner_plan is not None and inner_plan.phase2_groups:
+        raise NotImplementedError(
+            "FoldMode.FULL forward inner-axis tiling requires reduce-only inner axes"
+        )
+    tiled_arg_set = set(inner_plan.tiled_arguments) if inner_plan is not None else set()
+    outer_coord_axes = (
+        _outer_coord_axes_for_plan(regions["map_fold"], inner_plan, tiles, inner_set)
+        if inner_plan is not None
+        else ()
+    )
     helpers = [
-        _emit_region(name, region, sizes, tiles) for name, region in regions.items()
+        _emit_region(
+            "map_fold",
+            regions["map_fold"],
+            sizes,
+            tiles,
+            inner_plan=inner_plan,
+            outer_coord_axes=outer_coord_axes,
+        ),
+        _emit_region("project_output", regions["project_output"], sizes, tiles),
     ]
     buffers = tuple(binding.name for binding in stage.bindings)
     destinations = tuple(
@@ -359,6 +424,8 @@ def _emit_full_forward_source(
             )
         )
     for binding in stage.bindings:
+        if binding.name in tiled_arg_set:
+            continue
         lines.append(
             _binding_load(
                 binding,
@@ -369,7 +436,10 @@ def _emit_full_forward_source(
             )
         )
     call_args = [
-        f"tile_{binding.name.replace('.', '_')}" for binding in stage.bindings
+        _identifier(binding.name)
+        if binding.name in tiled_arg_set
+        else f"tile_{binding.name.replace('.', '_')}"
+        for binding in stage.bindings
     ]
     call_args.extend(
         _axis_index_arguments(
@@ -378,6 +448,7 @@ def _emit_full_forward_source(
     )
     if has_domain_valid:
         call_args.append("physical_valid")
+    call_args.extend(tile_coordinates.get(axis, "0") for axis in outer_coord_axes)
     lines.append(f"    state = map_fold({', '.join(call_args)})")
     lines.append(f"    visible = project_output({project_state})")
     owner_indices = tuple(
@@ -426,7 +497,9 @@ def _emit_partitioned_forward_source(
     partition_count = int(combine_attrs["partition_count"])
     regions = {
         "execution_identity": problem.execution_identity,
-        "map_fold_combine": _specialize_stage_region(problem.map_fold_combine, stage0),
+        "map_fold_combine": _specialize_stage_region(
+            problem.map_fold_combine, stage0, problem
+        ),
         "execution_combine": realize_contraction_precision(problem.execution_combine),
         "project_output": problem.project_output,
     }
@@ -434,8 +507,40 @@ def _emit_partitioned_forward_source(
         partition.axis: partition.tile
         for partition in stage0.effective_partitions
     }
+    tiled_inner0 = _tiled_inner_axes(problem, stage0)
+    inner_set = set(problem.spec.resolved_inner_axes)
+    inner_plan0 = (
+        build_inner_axis_plan(
+            regions["map_fold_combine"],
+            tiled_inner0,
+            global_arguments=frozenset(b.name for b in stage0.bindings),
+        )
+        if tiled_inner0
+        else None
+    )
+    if inner_plan0 is not None and inner_plan0.phase2_groups:
+        raise NotImplementedError(
+            "partitioned forward inner-axis tiling requires reduce-only inner axes"
+        )
+    tiled_arg_set0 = (
+        set(inner_plan0.tiled_arguments) if inner_plan0 is not None else set()
+    )
+    outer_coord_axes0 = (
+        _outer_coord_axes_for_plan(
+            regions["map_fold_combine"], inner_plan0, tiles, inner_set
+        )
+        if inner_plan0 is not None
+        else ()
+    )
     helpers = [
-        _emit_region(name, region, sizes, tiles)
+        _emit_region(
+            name,
+            region,
+            sizes,
+            tiles,
+            inner_plan=inner_plan0 if name == "map_fold_combine" else None,
+            outer_coord_axes=outer_coord_axes0 if name == "map_fold_combine" else (),
+        )
         for name, region in regions.items()
     ]
     identity_positions = {
@@ -495,6 +600,7 @@ def _emit_partitioned_forward_source(
             tiles=tiles,
         )
         for binding in stage0.resident_bindings
+        if binding.name not in tiled_arg_set0
     )
     lines0.extend(for_header0)
     has_domain_valid0 = any(
@@ -524,6 +630,8 @@ def _emit_partitioned_forward_source(
                 )
             )
         for binding in stage0.streamed_bindings:
+            if binding.name in tiled_arg_set0:
+                continue
             result.append(
                 _binding_load(
                     binding,
@@ -534,7 +642,9 @@ def _emit_partitioned_forward_source(
                 )
             )
         arguments = [
-            f"tile_{binding.name.replace('.', '_')}"
+            _identifier(binding.name)
+            if binding.name in tiled_arg_set0
+            else f"tile_{binding.name.replace('.', '_')}"
             for binding in stage0.bindings
         ]
         arguments.append("*state")
@@ -545,6 +655,7 @@ def _emit_partitioned_forward_source(
         )
         if has_domain_valid0:
             arguments.append("physical_valid")
+        arguments.extend(tile_coordinates.get(axis, "0") for axis in outer_coord_axes0)
         result.append(
             f"{body_indent}state = map_fold_combine({', '.join(arguments)})"
         )
@@ -763,12 +874,45 @@ def emit_cutile_source(
         )
     regions = {
         "execution_identity": problem.execution_identity,
-        "map_fold_combine": _specialize_stage_region(problem.map_fold_combine, stage),
+        "map_fold_combine": _specialize_stage_region(
+            problem.map_fold_combine, stage, problem
+        ),
         "project_output": problem.project_output,
     }
     tiles = {partition.axis: partition.tile for partition in stage.effective_partitions}
+    tiled_inner = _tiled_inner_axes(problem, stage)
+    inner_set = set(problem.spec.resolved_inner_axes)
+    inner_plan = (
+        build_inner_axis_plan(
+            regions["map_fold_combine"],
+            tiled_inner,
+            global_arguments=frozenset(b.name for b in stage.bindings),
+        )
+        if tiled_inner
+        else None
+    )
+    if inner_plan is not None and inner_plan.phase2_groups:
+        raise NotImplementedError(
+            "online forward inner-axis tiling requires reduce-only inner axes"
+        )
+    tiled_arg_set = set(inner_plan.tiled_arguments) if inner_plan is not None else set()
+    outer_coord_axes = (
+        _outer_coord_axes_for_plan(
+            regions["map_fold_combine"], inner_plan, tiles, inner_set
+        )
+        if inner_plan is not None
+        else ()
+    )
     helpers = [
-        _emit_region(name, region, sizes, tiles) for name, region in regions.items()
+        _emit_region(
+            name,
+            region,
+            sizes,
+            tiles,
+            inner_plan=inner_plan if name == "map_fold_combine" else None,
+            outer_coord_axes=outer_coord_axes if name == "map_fold_combine" else (),
+        )
+        for name, region in regions.items()
     ]
     buffers = tuple(binding.name for binding in stage.bindings)
     destinations = tuple(
@@ -834,6 +978,7 @@ def emit_cutile_source(
             tiles=tiles,
         )
         for binding in stage.resident_bindings
+        if binding.name not in tiled_arg_set
     )
     lines.extend(for_header)
     has_domain_valid = any(
@@ -863,6 +1008,8 @@ def emit_cutile_source(
                 )
             )
         for binding in stage.streamed_bindings:
+            if binding.name in tiled_arg_set:
+                continue
             result.append(
                 _binding_load(
                     binding,
@@ -873,7 +1020,10 @@ def emit_cutile_source(
                 )
             )
         arguments = [
-            f"tile_{binding.name.replace('.', '_')}" for binding in stage.bindings
+            _identifier(binding.name)
+            if binding.name in tiled_arg_set
+            else f"tile_{binding.name.replace('.', '_')}"
+            for binding in stage.bindings
         ]
         arguments.append("*state")
         arguments.extend(
@@ -881,6 +1031,7 @@ def emit_cutile_source(
         )
         if has_domain_valid:
             arguments.append("physical_valid")
+        arguments.extend(tile_coordinates.get(axis, "0") for axis in outer_coord_axes)
         result.append(f"{body_indent}state = map_fold_combine({', '.join(arguments)})")
         return result
 
@@ -967,7 +1118,7 @@ def _atomic_indices(
         local_shape = tuple(
             extent if index == dimension else 1 for index in range(len(axes))
         )
-        index = f"ct.reshape(ct.arange({extent}), {_tuple(local_shape)})"
+        index = f"ct.reshape(ct.arange({extent}, dtype=ct.int32), {_tuple(local_shape)})"
         if base != "0":
             index = f"({base} + {index})"
         result.append(index)
@@ -1029,6 +1180,479 @@ def _emit_embed_stage(
     return f"{helper}\n\n" + "\n".join(lines)
 
 
+def _emit_finalize_stage_inner_tiled(
+    problem: FoldProgram,
+    stage: TiledStage,
+    region: TensorRegion,
+    sizes: dict[str, int],
+    tiles: dict[str, int],
+    tiled_inner: tuple[str, ...],
+) -> str:
+    """Emit Phase-1 K-loops + Strategy-1 Phase-2 output loops for tiled inner axes."""
+    loop = stage.loop
+    assert loop is not None
+    inner_set = set(problem.spec.resolved_inner_axes)
+    tiled_inner_set = set(tiled_inner)
+    inner_plan = build_inner_axis_plan(
+        region,
+        tiled_inner,
+        global_arguments=frozenset(
+            b.name for b in stage.bindings if not b.name.startswith("prefix.")
+        ),
+    )
+    tiled_arg_set = set(inner_plan.tiled_arguments)
+    outer_coord_axes = _outer_coord_axes_for_plan(region, inner_plan, tiles, inner_set)
+    call = next(operation for operation in loop.body if operation.op == "call_region")
+    call_output_by_id = {value.id: value for value in call.outputs}
+    call_output_by_name = {value.name: value for value in call.outputs}
+    eligible_acc = _eligible_mma_accumulator_results(region, sizes, tiles)
+
+    phase2_res_names = {
+        res_name for group in inner_plan.phase2_groups for res_name, _ in group.results
+    }
+    persistent_store_dests = {
+        dict(op.attributes)["destination"]
+        for op in stage.commits
+        if op.op == "store"
+    }
+    streamed_store_dests = {
+        dict(op.attributes)["destination"]
+        for op in loop.body
+        if op.op == "store"
+    }
+    atomic_dests = {
+        dict(op.attributes)["destination"]
+        for op in (*loop.body, *stage.commits)
+        if op.op == "atomic_add_relaxed"
+    }
+
+    # Phase-1 fused persistent carries (for untiled outputs only).
+    fused_add_by_res: dict[str, str] = {}
+    fused_add_ops: set[int] = set()
+    carry_acc_dtype: dict[int, str] = {}
+    for op_idx, operation in enumerate(loop.body):
+        if operation.op == "add":
+            call_out = call_output_by_id.get(operation.inputs[1].id)
+            if (
+                call_out is not None
+                and call_out.name not in phase2_res_names
+                and call_out.name in eligible_acc
+            ):
+                carry_var = f"state_{operation.inputs[0].name.replace('.', '_')}"
+                fused_add_by_res[call_out.name] = carry_var
+                fused_add_ops.add(op_idx)
+                _, acc_dtype, _ = eligible_acc[call_out.name]
+                carry_acc_dtype[operation.inputs[0].id] = acc_dtype
+
+    result_id_by_name = dict(region.results)
+    phase1_fp32_results = {
+        f"partial_grad_input.{dest}"
+        for dest in atomic_dests
+        if f"partial_grad_input.{dest}" in result_id_by_name
+        and f"partial_grad_input.{dest}" not in phase2_res_names
+        and region.nodes[result_id_by_name[f"partial_grad_input.{dest}"]].dtype
+        in {"bfloat16", "float16"}
+    }
+    phase1_acc_params = {
+        res_name: f"acc_{res_name.replace('.', '_')}"
+        for res_name, _ in inner_plan.phase1_results
+        if res_name in fused_add_by_res
+    }
+
+    # Emit Phase-2 helpers and collect all Phase-1 frontier ids needed by Phase 2.
+    phase2_helpers: list[str] = []
+    phase2_specs: list[dict[str, Any]] = []
+    all_frontier_ids: list[int] = []
+    for g_idx, group in enumerate(inner_plan.phase2_groups):
+        g_acc_params: dict[str, str] = {}
+        g_fp32_results: set[str] = set()
+        for res_name, res_nid in group.results:
+            dest = res_name.removeprefix("partial_grad_input.")
+            if dest in persistent_store_dests and res_name in eligible_acc:
+                g_acc_params[res_name] = f"acc_{dest.replace('.', '_')}"
+            if (
+                dest in persistent_store_dests or dest in atomic_dests
+            ) and region.nodes[res_nid].dtype in {"bfloat16", "float16"}:
+                g_fp32_results.add(res_name)
+        fn_name = f"map_finalize_phase2_{g_idx}"
+        fn_src, f_ids, untiled_a_ids, idx_nodes, uses_dom = _emit_phase2_group(
+            fn_name,
+            region,
+            group,
+            sizes,
+            tiles,
+            accumulator_params=g_acc_params or None,
+            fp32_results=g_fp32_results or None,
+        )
+        phase2_helpers.append(fn_src)
+        for fid in f_ids:
+            if fid not in all_frontier_ids:
+                all_frontier_ids.append(fid)
+        phase2_specs.append(
+            {
+                "fn_name": fn_name,
+                "group": group,
+                "frontier_ids": f_ids,
+                "untiled_arg_ids": untiled_a_ids,
+                "index_nodes": idx_nodes,
+                "uses_domain_valid": uses_dom,
+                "acc_params": g_acc_params,
+            }
+        )
+
+    phase1_helper = _emit_region(
+        "map_finalize_phase1",
+        region,
+        sizes,
+        tiles,
+        accumulator_params=phase1_acc_params or None,
+        fp32_results=phase1_fp32_results or None,
+        inner_plan=inner_plan,
+        outer_coord_axes=outer_coord_axes,
+        extra_return_ids=tuple(all_frontier_ids),
+    )
+
+    destinations = tuple(
+        dict(operation.attributes)["destination"]
+        for operation in (*loop.body, *stage.commits)
+        if operation.op in {"store", "atomic_add_relaxed"}
+    )
+    parameters = tuple(_identifier(binding.name) for binding in stage.bindings) + tuple(
+        f"grad_{name.replace('.', '_')}" for name in dict.fromkeys(destinations)
+    )
+    lines = [
+        "@ct.kernel",
+        f"def {stage.name}({', '.join(parameters)}):",
+        "    pid = ct.bid(0)",
+    ]
+    coordinates: dict[str, str] = {}
+    for partition in stage.grid_partitions:
+        coordinate = f"program_{partition.axis}"
+        lines.extend(
+            (
+                f"    {coordinate} = pid % {partition.programs}",
+                f"    pid = pid // {partition.programs}",
+            )
+        )
+        coordinates[partition.axis] = coordinate
+    partition = next(
+        item for item in stage.effective_partitions if item.axis == loop.axis.axis
+    )
+    partition_by_axis = {item.axis: item for item in stage.effective_partitions}
+    loop_coordinate = coordinates.get(partition.axis, "0")
+    tightened = _monotonic_loop_upper_bound(
+        problem.map_fold, partition, partition_by_axis, coordinates
+    )
+    preamble, for_header, has_extra, base = _emit_loop_structure(
+        partition, loop_coordinate, tightened_bound=tightened
+    )
+    lines.extend(preamble)
+
+    # Outer register carries ONLY for carries that do not span tiled inner axes.
+    for carry in loop.carries:
+        if set(carry.argument.signature.axes) & tiled_inner_set:
+            continue
+        shape = _shape(carry.argument.signature.axes, sizes, tiles)
+        init_dtype = carry_acc_dtype.get(
+            carry.argument.id, carry.argument.signature.dtype
+        )
+        lines.append(
+            f"    state_{carry.argument.name.replace('.', '_')} = "
+            f"ct.zeros({_tuple(shape)}, {_CT_DTYPE[init_dtype]})"
+        )
+
+    binding_by_region_arg_id: dict[int, tuple[Any, Any]] = {}
+    param_by_arg_name = {
+        binding.name: (binding, parameter)
+        for binding, parameter in zip(stage.bindings, stage.parameters, strict=True)
+    }
+    for arg_name, arg_nid in region.arguments:
+        if arg_name in param_by_arg_name:
+            binding_by_region_arg_id[arg_nid] = param_by_arg_name[arg_name]
+
+    resident_parameters: dict[int, str] = {}
+    for binding, parameter in zip(stage.bindings, stage.parameters, strict=True):
+        if binding.name in tiled_arg_set:
+            resident_parameters[parameter.id] = _identifier(binding.name)
+        elif binding.name.startswith("prefix."):
+            shape = _shape(binding.axes, sizes, tiles)
+            indices = (
+                loop_coordinate,
+                *_tile_indices(binding.axes, coordinates, tiles),
+            )
+            state_var = f"state_{_identifier(binding.name)}"
+            lines.append(
+                f"    {state_var} = ct.reshape(ct.load({_identifier(binding.name)}, "
+                f"{_tuple(indices)}, {_tuple((1, *shape))}, "
+                f"padding_mode=ct.PaddingMode.ZERO), {_tuple(shape)})"
+            )
+            resident_parameters[parameter.id] = state_var
+        elif binding in stage.resident_bindings:
+            lines.append(
+                _binding_load(
+                    binding,
+                    indent="    ",
+                    coordinates=coordinates,
+                    sizes=sizes,
+                    tiles=tiles,
+                )
+            )
+            resident_parameters[parameter.id] = f"tile_{_identifier(binding.name)}"
+
+    has_domain_valid = any(n.op == "domain_valid" for n in region.nodes)
+
+    def emit_iteration(indent: str) -> list[str]:
+        tile_coordinates = {**coordinates, partition.axis: "loop_tile"}
+        result: list[str] = []
+        guard = (
+            None
+            if tightened is not None
+            else _tile_mask_guard(problem.map_fold, partition_by_axis, tile_coordinates)
+        )
+        body_indent = indent
+        if guard is not None:
+            result.append(f"{indent}if {guard}:")
+            body_indent += "    "
+        if has_domain_valid:
+            result.extend(
+                f"{body_indent}{line}"
+                for line in _physical_valid_lines(
+                    (*problem.spec.batch_axes, *problem.spec.fold_axes),
+                    partition_by_axis,
+                    tile_coordinates,
+                )
+            )
+        loaded: dict[int, str] = dict(resident_parameters)
+        for binding, parameter in zip(stage.bindings, stage.parameters, strict=True):
+            if parameter.id in loaded:
+                continue
+            name = f"tile_{binding.name.replace('.', '_')}"
+            result.append(
+                _binding_load(
+                    binding,
+                    indent=body_indent,
+                    coordinates=tile_coordinates,
+                    sizes=sizes,
+                    tiles=tiles,
+                )
+            )
+            loaded[parameter.id] = name
+
+        # --- Phase 1 call ---
+        arguments = [loaded[value.id] for value in call.inputs]
+        arguments.extend(
+            _axis_index_arguments(region, partition_by_axis, tile_coordinates, sizes)
+        )
+        if has_domain_valid:
+            arguments.append("physical_valid")
+        for res_name, _ in inner_plan.phase1_results:
+            if res_name in fused_add_by_res:
+                arguments.append(fused_add_by_res[res_name])
+        arguments.extend(tile_coordinates.get(axis, "0") for axis in outer_coord_axes)
+
+        unpack_vars: list[str] = []
+        names: dict[int, str] = {}
+        updated_prefixes: list[str] = []
+        for res_name, _ in inner_plan.phase1_results:
+            if res_name in fused_add_by_res:
+                var = fused_add_by_res[res_name]
+                names[call_output_by_name[res_name].id] = var
+                unpack_vars.append(var)
+            elif res_name in call_output_by_name:
+                var = f"partial_{res_name.replace('.', '_')}"
+                names[call_output_by_name[res_name].id] = var
+                unpack_vars.append(var)
+            elif res_name.startswith("updated_prefix."):
+                suffix = res_name.removeprefix("updated_prefix.").replace(".", "_")
+                var = f"next_prefix_{suffix}"
+                unpack_vars.append(var)
+                updated_prefixes.append(suffix)
+            else:
+                unpack_vars.append("_")
+        for fid in all_frontier_ids:
+            unpack_vars.append(f"frontier_{fid}")
+
+        if unpack_vars:
+            lhs_unpack = (
+                f"{unpack_vars[0]},"
+                if len(unpack_vars) == 1
+                else ", ".join(unpack_vars)
+            )
+            result.append(
+                f"{body_indent}{lhs_unpack} = map_finalize_phase1({', '.join(arguments)})"
+            )
+        else:
+            result.append(f"{body_indent}map_finalize_phase1({', '.join(arguments)})")
+
+        for suffix in updated_prefixes:
+            result.append(f"{body_indent}state_prefix_{suffix} = next_prefix_{suffix}")
+
+        # Phase-1 untiled loop-body updates/commits.
+        for op_idx, operation in enumerate(loop.body):
+            if operation.op == "add":
+                if set(operation.outputs[0].signature.axes) & tiled_inner_set:
+                    continue
+                carry_name = f"state_{operation.inputs[0].name.replace('.', '_')}"
+                if op_idx not in fused_add_ops:
+                    result.append(
+                        f"{body_indent}{carry_name} += {names[operation.inputs[1].id]}"
+                    )
+                names[operation.outputs[0].id] = carry_name
+            elif operation.op in {"store", "atomic_add_relaxed"}:
+                if set(operation.inputs[0].signature.axes) & tiled_inner_set:
+                    continue
+                destination = dict(operation.attributes)["destination"]
+                source = names[operation.inputs[0].id]
+                signature = operation.inputs[0].signature
+                iteration_coordinates = {
+                    **coordinates,
+                    partition.axis: "loop_tile",
+                }
+                if operation.op == "store":
+                    indices = _tile_indices(
+                        signature.axes, iteration_coordinates, tiles
+                    )
+                    result.append(
+                        f"{body_indent}ct.store(grad_{destination.replace('.', '_')}, "
+                        f"{_tuple(indices)}, {source})"
+                    )
+                else:
+                    indices = _atomic_indices(
+                        signature.axes, iteration_coordinates, sizes, tiles
+                    )
+                    result.append(
+                        f"{body_indent}ct.atomic_add(grad_{destination.replace('.', '_')}, "
+                        f"{_tuple(indices)}, {source}, memory_order=ct.MemoryOrder.RELAXED)"
+                    )
+
+        # --- Phase 2 output loops ---
+        for g_idx, spec in enumerate(phase2_specs):
+            group = spec["group"]
+            p2_indent = body_indent
+            inner_coords = dict(tile_coordinates)
+            for ax in group.out_axes:
+                lvar = f"inner_{ax}_{g_idx}"
+                tcount = (sizes[ax] + tiles[ax] - 1) // tiles[ax]
+                result.append(f"{p2_indent}for {lvar} in range({tcount}):")
+                p2_indent += "    "
+                inner_coords[ax] = lvar
+
+            p2_args: list[str] = [f"frontier_{fid}" for fid in spec["frontier_ids"]]
+            for aid in spec["untiled_arg_ids"]:
+                _, param = binding_by_region_arg_id[aid]
+                p2_args.append(loaded[param.id])
+            for aid in group.tiled_arg_ids:
+                binding, _ = binding_by_region_arg_id[aid]
+                tvar = f"p2tile_{_identifier(binding.name)}_{g_idx}"
+                result.append(
+                    f"{p2_indent}{tvar} = ct.load({_identifier(binding.name)}, "
+                    f"{_tuple(_tile_indices(binding.axes, inner_coords, tiles))}, "
+                    f"{_tuple(_shape(binding.axes, sizes, tiles))}, "
+                    "padding_mode=ct.PaddingMode.ZERO)"
+                )
+                p2_args.append(tvar)
+            for inode in spec["index_nodes"]:
+                ax = inode.attribute("axis")
+                part = partition_by_axis.get(ax)
+                if part is None:
+                    p2_args.append(f"ct.arange({sizes[ax]}, dtype={_CT_DTYPE[inode.dtype]})")
+                else:
+                    coord = inner_coords.get(ax, "0")
+                    p2_args.append(
+                        f"({coord} * {part.tile} + ct.arange({part.tile}, dtype={_CT_DTYPE[inode.dtype]}))"
+                    )
+            if spec["uses_domain_valid"]:
+                p2_args.append("physical_valid")
+
+            prev_vars: dict[str, str] = {}
+            for res_name, res_nid in group.results:
+                dest = res_name.removeprefix("partial_grad_input.")
+                if dest in persistent_store_dests:
+                    res_node = region.nodes[res_nid]
+                    pvar = f"prev_grad_{dest.replace('.', '_')}_{g_idx}"
+                    result.append(
+                        f"{p2_indent}{pvar} = ct.load(grad_{dest.replace('.', '_')}, "
+                        f"{_tuple(_tile_indices(res_node.axes, inner_coords, tiles))}, "
+                        f"{_tuple(_shape(res_node.axes, sizes, tiles))}, "
+                        "padding_mode=ct.PaddingMode.ZERO)"
+                    )
+                    prev_vars[res_name] = pvar
+                    if res_name in spec["acc_params"]:
+                        p2_args.append(pvar)
+
+            p2_outs = [
+                f"p2out_{res_name.replace('.', '_')}_{g_idx}"
+                for res_name, _ in group.results
+            ]
+            p2_lhs = f"{p2_outs[0]}," if len(p2_outs) == 1 else ", ".join(p2_outs)
+            result.append(
+                f"{p2_indent}{p2_lhs} = {spec['fn_name']}({', '.join(p2_args)})"
+            )
+            for (res_name, res_nid), out_var in zip(group.results, p2_outs, strict=True):
+                dest = res_name.removeprefix("partial_grad_input.")
+                res_node = region.nodes[res_nid]
+                grad_buf = f"grad_{dest.replace('.', '_')}"
+                if dest in persistent_store_dests:
+                    val_expr = (
+                        out_var
+                        if res_name in spec["acc_params"]
+                        else f"({prev_vars[res_name]}) + ({out_var})"
+                    )
+                    indices = _tile_indices(res_node.axes, inner_coords, tiles)
+                    result.append(
+                        f"{p2_indent}ct.store({grad_buf}, {_tuple(indices)}, {val_expr})"
+                    )
+                elif dest in streamed_store_dests:
+                    indices = _tile_indices(res_node.axes, inner_coords, tiles)
+                    result.append(
+                        f"{p2_indent}ct.store({grad_buf}, {_tuple(indices)}, {out_var})"
+                    )
+                else:
+                    indices = _atomic_indices(res_node.axes, inner_coords, sizes, tiles)
+                    result.append(
+                        f"{p2_indent}ct.atomic_add({grad_buf}, {_tuple(indices)}, {out_var}, "
+                        "memory_order=ct.MemoryOrder.RELAXED)"
+                    )
+        return result
+
+    lines.extend(for_header)
+    lines.extend(emit_iteration("        "))
+    if has_extra:
+        lines.extend(("    if loop_extra:", f"        loop_tile = loop_offset + {base}"))
+        lines.extend(emit_iteration("        "))
+    carry_results = {carry.result.id: carry for carry in loop.carries}
+    for operation in stage.commits:
+        if set(operation.inputs[0].signature.axes) & tiled_inner_set:
+            continue
+        destination = dict(operation.attributes)["destination"]
+        carry = carry_results[operation.inputs[0].id]
+        source = f"state_{carry.argument.name.replace('.', '_')}"
+        signature = operation.inputs[0].signature
+        acc_dtype = carry_acc_dtype.get(carry.argument.id, signature.dtype)
+        if operation.op == "store":
+            if acc_dtype != signature.dtype:
+                source = f"({source}).astype({_CT_DTYPE[signature.dtype]})"
+            indices = _tile_indices(signature.axes, coordinates, tiles)
+            lines.append(
+                f"    ct.store(grad_{destination.replace('.', '_')}, "
+                f"{_tuple(indices)}, {source})"
+            )
+        else:
+            if signature.dtype in {"bfloat16", "float16"} and acc_dtype != "float32":
+                source = f"({source}).astype(ct.float32)"
+            elif (
+                signature.dtype not in {"bfloat16", "float16"}
+                and acc_dtype != signature.dtype
+            ):
+                source = f"({source}).astype({_CT_DTYPE[signature.dtype]})"
+            indices = _atomic_indices(signature.axes, coordinates, sizes, tiles)
+            lines.append(
+                f"    ct.atomic_add(grad_{destination.replace('.', '_')}, "
+                f"{_tuple(indices)}, {source}, memory_order=ct.MemoryOrder.RELAXED)"
+            )
+    return "\n\n".join((phase1_helper, *phase2_helpers, "\n".join(lines)))
+
+
 def _emit_finalize_stage(
     problem: FoldProgram,
     stage: TiledStage,
@@ -1044,8 +1668,13 @@ def _emit_finalize_stage(
     )
     if raw_region is None:
         raise ValueError("backward plan requires a finalize region")
-    region = _specialize_stage_region(raw_region, stage)
+    region = _specialize_stage_region(raw_region, stage, problem)
     tiles = {partition.axis: partition.tile for partition in stage.effective_partitions}
+    tiled_inner = _tiled_inner_axes(problem, stage)
+    if tiled_inner:
+        return _emit_finalize_stage_inner_tiled(
+            problem, stage, region, sizes, tiles, tiled_inner
+        )
     call = next(operation for operation in loop.body if operation.op == "call_region")
     call_output_by_id = {value.id: value for value in call.outputs}
     eligible_acc = _eligible_mma_accumulator_results(region, sizes, tiles)
@@ -1302,6 +1931,446 @@ def _emit_finalize_stage(
     return f"{helper}\n\n" + "\n".join(lines)
 
 
+def _emit_chunked_frontier_backward(
+    problem: FoldProgram,
+    stage1: TiledStage,
+    stage2_stages: tuple[TiledStage, ...],
+    sizes: dict[str, int],
+) -> str:
+    """Emit Stage-1 frontier kernel + atomic-free Stage-2 kernels for chunked-frontier backward."""
+    if problem.map_finalize_map_vjp is None:
+        raise ValueError("chunked-frontier backward requires map_finalize_map_vjp")
+    s1_attrs = dict(stage1.epilogue[0].attributes)
+    chunks = dict(s1_attrs["chunks"])
+    tiled_inner = tuple(s1_attrs["tiled_inner"])
+    outer_axes = (*problem.spec.batch_axes, *problem.spec.fold_axes)
+    inner_set = set(problem.spec.resolved_inner_axes)
+
+    region = _specialize_stage_region(problem.map_finalize_map_vjp, stage1, problem)
+    tiles = {p.axis: p.tile for p in stage1.effective_partitions}
+    partition_by_axis = {p.axis: p for p in stage1.effective_partitions}
+    bwd_globals = frozenset(
+        name for name, _ in region.arguments if not name.startswith("prefix.")
+    )
+    cf_plan = build_chunked_frontier_plan(
+        region, outer_axes, tiled_inner, global_arguments=bwd_globals
+    )
+    inner_plan = cf_plan.inner_plan
+    tiled_arg_set = set(inner_plan.tiled_arguments)
+    outer_coord_axes = _outer_coord_axes_for_plan(region, inner_plan, tiles, inner_set)
+    arg_name_by_id = {nid: name for name, nid in region.arguments}
+    frontier_by_id = cf_plan.frontier_by_id()
+    frontier_storage_dtypes = {
+        fv.node_id: fv.storage_dtype for fv in cf_plan.frontier_values
+    }
+    chunked_axes = tuple(a for a in outer_axes if chunks[a] < sizes[a])
+    chunk_set = set(chunked_axes)
+    scalar_params = tuple(
+        item for a in chunked_axes for item in (f"off_{a}", f"count_{a}")
+    )
+
+    sections: list[str] = []
+
+    # --- Helper 1: map_finalize_phase1 ---
+    phase1_helper = _emit_region(
+        "map_finalize_phase1",
+        region,
+        sizes,
+        tiles,
+        inner_plan=inner_plan,
+        outer_coord_axes=outer_coord_axes,
+        extra_return_ids=tuple(fv.node_id for fv in cf_plan.frontier_values),
+    )
+    sections.append(phase1_helper)
+
+    # --- Kernel 1: map_finalize_frontier ---
+    s1_grad_dests = tuple(
+        res_name.removeprefix("partial_grad_input.")
+        for res_name, _ in cf_plan.stage1_results
+    )
+    s1_params = (
+        tuple(_identifier(b.name) for b in stage1.bindings)
+        + tuple(f"frontier_{fv.node_id}" for fv in cf_plan.frontier_values)
+        + tuple(f"grad_{dest.replace('.', '_')}" for dest in s1_grad_dests)
+        + scalar_params
+    )
+    lines1 = [
+        "@ct.kernel",
+        f"def {stage1.name}({', '.join(s1_params)}):",
+        "    pid = ct.bid(0)",
+    ]
+    local_coords: dict[str, str] = {}
+    global_coords: dict[str, str] = {}
+    for a in outer_axes:
+        if a in chunk_set:
+            lines1.extend(
+                (
+                    f"    local_{a} = pid % count_{a}",
+                    f"    pid = pid // count_{a}",
+                    f"    global_{a} = off_{a} + local_{a}",
+                )
+            )
+            local_coords[a] = f"local_{a}"
+            global_coords[a] = f"global_{a}"
+        else:
+            tcount = (sizes[a] + tiles[a] - 1) // tiles[a]
+            lines1.extend(
+                (
+                    f"    local_{a} = pid % {tcount}",
+                    f"    pid = pid // {tcount}",
+                )
+            )
+            local_coords[a] = f"local_{a}"
+            global_coords[a] = f"local_{a}"
+
+    has_domain_valid = any(n.op == "domain_valid" for n in region.nodes)
+    guard1 = _tile_mask_guard(problem.map_fold, partition_by_axis, global_coords)
+    body_indent = "    "
+    if guard1 is not None:
+        lines1.append(f"    if {guard1}:")
+        body_indent = "        "
+    if has_domain_valid:
+        lines1.extend(
+            f"{body_indent}{line}"
+            for line in _physical_valid_lines(outer_axes, partition_by_axis, global_coords)
+        )
+    p1_arg_exprs: list[str] = []
+    for binding in stage1.bindings:
+        if binding.name in tiled_arg_set:
+            p1_arg_exprs.append(_identifier(binding.name))
+        else:
+            lines1.append(
+                _binding_load(
+                    binding,
+                    indent=body_indent,
+                    coordinates=global_coords,
+                    sizes=sizes,
+                    tiles=tiles,
+                )
+            )
+            p1_arg_exprs.append(f"tile_{_identifier(binding.name)}")
+    p1_arg_exprs.extend(
+        _axis_index_arguments(region, partition_by_axis, global_coords, sizes)
+    )
+    if has_domain_valid:
+        p1_arg_exprs.append("physical_valid")
+    p1_arg_exprs.extend(global_coords.get(a, "0") for a in outer_coord_axes)
+
+    unpack_vars = [
+        f"s1out_{idx}" for idx in range(len(cf_plan.stage1_results))
+    ] + [f"fval_{fv.node_id}" for fv in cf_plan.frontier_values]
+    lhs = f"{unpack_vars[0]}," if len(unpack_vars) == 1 else ", ".join(unpack_vars)
+    lines1.append(f"{body_indent}{lhs} = map_finalize_phase1({', '.join(p1_arg_exprs)})")
+
+    for idx, (res_name, res_nid) in enumerate(cf_plan.stage1_results):
+        dest = res_name.removeprefix("partial_grad_input.")
+        res_node = region.nodes[res_nid]
+        indices = _tile_indices(res_node.axes, global_coords, tiles)
+        lines1.append(
+            f"{body_indent}ct.store(grad_{dest.replace('.', '_')}, {_tuple(indices)}, s1out_{idx})"
+        )
+
+    for fv in cf_plan.frontier_values:
+        fvar = f"fval_{fv.node_id}"
+        fshape = _shape(fv.axes, sizes, tiles)
+        tail_axes = [a for a in fv.axes if sizes[a] % tiles[a] != 0]
+        if tail_axes:
+            terms: list[str] = []
+            for ta in tail_axes:
+                dim = fv.axes.index(ta)
+                m_shape = tuple(
+                    tiles[ta] if d == dim else 1 for d in range(len(fv.axes))
+                )
+                tvar = f"fvalid_{fv.node_id}_{ta}"
+                lines1.append(
+                    f"{body_indent}{tvar} = ct.reshape(({global_coords[ta]} * {tiles[ta]} + "
+                    f"ct.arange({tiles[ta]}, dtype=ct.int32)) < {sizes[ta]}, {_tuple(m_shape)})"
+                )
+                terms.append(tvar)
+            cond = " & ".join(terms)
+            lines1.append(
+                f"{body_indent}{fvar} = ct.where(ct.broadcast_to({cond}, {_tuple(fshape)}), "
+                f"{fvar}, ct.full({_tuple(fshape)}, 0.0, {_CT_DTYPE[fv.ir_dtype]}))"
+            )
+        if fv.storage_dtype != fv.ir_dtype:
+            lines1.append(
+                f"{body_indent}{fvar} = ({fvar}).astype({_CT_DTYPE[fv.storage_dtype]})"
+            )
+        local_idx = _tile_indices(fv.axes, local_coords, tiles)
+        lines1.append(
+            f"{body_indent}ct.store(frontier_{fv.node_id}, {_tuple(local_idx)}, {fvar})"
+        )
+
+    if guard1 is not None:
+        lines1.append("    else:")
+        for fv in cf_plan.frontier_values:
+            fshape = _shape(fv.axes, sizes, tiles)
+            local_idx = _tile_indices(fv.axes, local_coords, tiles)
+            lines1.append(
+                f"        ct.store(frontier_{fv.node_id}, {_tuple(local_idx)}, "
+                f"ct.zeros({_tuple(fshape)}, {_CT_DTYPE[fv.storage_dtype]}))"
+            )
+        for res_name, res_nid in cf_plan.stage1_results:
+            dest = res_name.removeprefix("partial_grad_input.")
+            res_node = region.nodes[res_nid]
+            rshape = _shape(res_node.axes, sizes, tiles)
+            indices = _tile_indices(res_node.axes, global_coords, tiles)
+            lines1.append(
+                f"        ct.store(grad_{dest.replace('.', '_')}, {_tuple(indices)}, "
+                f"ct.zeros({_tuple(rshape)}, {_CT_DTYPE[res_node.dtype]}))"
+            )
+    sections.append("\n".join(lines1))
+
+    # --- Helpers & Kernels 2_g: atomic-free Stage-2 output contractions ---
+    eligible_acc = _eligible_mma_accumulator_results(region, sizes, tiles)
+    for g_idx, (group, s2_stage) in enumerate(
+        zip(cf_plan.stage2_groups, stage2_stages, strict=True)
+    ):
+        scheduled_fids = tuple(dict(s2_stage.epilogue[0].attributes)["frontier_ids"])
+        if scheduled_fids != group.frontier_ids:
+            raise ValueError(
+                f"frontier id mismatch in {s2_stage.name}: schedule={scheduled_fids} vs codegen={group.frontier_ids}"
+            )
+        g_acc_params: dict[str, str] = {}
+        g_fp32_results: set[str] = set()
+        for res_name, res_nid in group.results:
+            dest = res_name.removeprefix("partial_grad_input.")
+            if res_name in eligible_acc:
+                g_acc_params[res_name] = f"acc_{dest.replace('.', '_')}"
+            if region.nodes[res_nid].dtype in {"bfloat16", "float16"}:
+                g_fp32_results.add(res_name)
+
+        fn_name = f"map_finalize_phase2_{g_idx}"
+        idx_nodes = tuple(region.nodes[iid] for iid in group.index_node_ids)
+        fn_src, f_ids, untiled_a_ids, _, _ = _emit_phase2_group(
+            fn_name,
+            region,
+            group.as_inner_output_group(),
+            sizes,
+            tiles,
+            accumulator_params=g_acc_params or None,
+            fp32_results=g_fp32_results or None,
+            frontier_ids_override=group.frontier_ids,
+            untiled_arg_ids_override=group.untiled_arg_ids,
+            index_nodes_override=idx_nodes,
+            uses_domain_valid_override=group.uses_domain_valid,
+            frontier_storage_dtypes=frontier_storage_dtypes,
+        )
+        sections.append(fn_src)
+
+        is_chunked_k = any(chunks[k] < sizes[k] for k in group.k_outer_axes)
+        k_set = set(group.k_outer_axes)
+        destinations = tuple(
+            res_name.removeprefix("partial_grad_input.") for res_name, _ in group.results
+        )
+        all_arg_ids = (*untiled_a_ids, *group.tiled_arg_ids)
+        s2_params = (
+            tuple(f"frontier_{fid}" for fid in f_ids)
+            + tuple(_identifier(arg_name_by_id[aid]) for aid in all_arg_ids)
+            + tuple(f"grad_{dest.replace('.', '_')}" for dest in destinations)
+            + scalar_params
+        )
+
+        def _emit_s2_kernel(kernel_name: str, *, mode: str) -> str:
+            klines = [
+                "@ct.kernel",
+                f"def {kernel_name}({', '.join(s2_params)}):",
+                "    pid = ct.bid(0)",
+            ]
+            g_local: dict[str, str] = {}
+            g_global: dict[str, str] = {}
+            for a in group.grid_outer_axes:
+                if a in chunk_set:
+                    klines.extend(
+                        (
+                            f"    local_{a} = pid % count_{a}",
+                            f"    pid = pid // count_{a}",
+                            f"    global_{a} = off_{a} + local_{a}",
+                        )
+                    )
+                    g_local[a] = f"local_{a}"
+                    g_global[a] = f"global_{a}"
+                else:
+                    tcount = (sizes[a] + tiles[a] - 1) // tiles[a]
+                    klines.extend(
+                        (
+                            f"    local_{a} = pid % {tcount}",
+                            f"    pid = pid // {tcount}",
+                        )
+                    )
+                    g_local[a] = f"local_{a}"
+                    g_global[a] = f"local_{a}"
+            for d in group.grid_inner_axes:
+                tcount = (sizes[d] + tiles[d] - 1) // tiles[d]
+                klines.extend(
+                    (
+                        f"    program_{d} = pid % {tcount}",
+                        f"    pid = pid // {tcount}",
+                    )
+                )
+                g_local[d] = f"program_{d}"
+                g_global[d] = f"program_{d}"
+
+            # Load K-invariant arguments once before the K-loop.
+            resident_args: dict[int, str] = {}
+            for aid in all_arg_ids:
+                anode = region.nodes[aid]
+                if not (set(anode.axes) & k_set):
+                    aname = _identifier(arg_name_by_id[aid])
+                    tvar = f"res_{aname}"
+                    klines.append(
+                        f"    {tvar} = ct.load({aname}, "
+                        f"{_tuple(_tile_indices(anode.axes, g_global, tiles))}, "
+                        f"{_tuple(_shape(anode.axes, sizes, tiles))}, "
+                        "padding_mode=ct.PaddingMode.ZERO)"
+                    )
+                    resident_args[aid] = tvar
+
+            # Initialize FP32 register accumulators.
+            acc_vars: dict[str, str] = {}
+            acc_dtypes: dict[str, str] = {}
+            for res_name, res_nid in group.results:
+                dest = res_name.removeprefix("partial_grad_input.")
+                res_node = region.nodes[res_nid]
+                adtype = (
+                    "float32"
+                    if res_node.dtype in {"bfloat16", "float16"}
+                    else res_node.dtype
+                )
+                avar = f"acc_{dest.replace('.', '_')}"
+                acc_vars[res_name] = avar
+                acc_dtypes[res_name] = adtype
+                klines.append(
+                    f"    {avar} = ct.zeros({_tuple(_shape(res_node.axes, sizes, tiles))}, "
+                    f"{_CT_DTYPE[adtype]})"
+                )
+
+            # Nested K-loop(s) over group.k_outer_axes.
+            indent = "    "
+            iter_local = dict(g_local)
+            iter_global = dict(g_global)
+            for k in group.k_outer_axes:
+                if k in chunk_set:
+                    klines.append(f"{indent}for local_{k} in range(count_{k}):")
+                    indent += "    "
+                    klines.append(f"{indent}global_{k} = off_{k} + local_{k}")
+                    iter_local[k] = f"local_{k}"
+                    iter_global[k] = f"global_{k}"
+                else:
+                    tcount = (sizes[k] + tiles[k] - 1) // tiles[k]
+                    klines.append(f"{indent}for local_{k} in range({tcount}):")
+                    indent += "    "
+                    iter_local[k] = f"local_{k}"
+                    iter_global[k] = f"local_{k}"
+
+            guard2 = _tile_mask_guard(problem.map_fold, partition_by_axis, iter_global)
+            if guard2 is not None:
+                klines.append(f"{indent}if {guard2}:")
+                indent += "    "
+            if group.uses_domain_valid:
+                klines.extend(
+                    f"{indent}{line}"
+                    for line in _physical_valid_lines(
+                        outer_axes, partition_by_axis, iter_global
+                    )
+                )
+
+            call_args: list[str] = []
+            for fid in f_ids:
+                fv = frontier_by_id[fid]
+                fvar = f"ftile_{fid}"
+                klines.append(
+                    f"{indent}{fvar} = ct.load(frontier_{fid}, "
+                    f"{_tuple(_tile_indices(fv.axes, iter_local, tiles))}, "
+                    f"{_tuple(_shape(fv.axes, sizes, tiles))}, "
+                    "padding_mode=ct.PaddingMode.ZERO)"
+                )
+                call_args.append(fvar)
+            for aid in all_arg_ids:
+                if aid in resident_args:
+                    call_args.append(resident_args[aid])
+                else:
+                    anode = region.nodes[aid]
+                    aname = _identifier(arg_name_by_id[aid])
+                    tvar = f"ktile_{aname}"
+                    klines.append(
+                        f"{indent}{tvar} = ct.load({aname}, "
+                        f"{_tuple(_tile_indices(anode.axes, iter_global, tiles))}, "
+                        f"{_tuple(_shape(anode.axes, sizes, tiles))}, "
+                        "padding_mode=ct.PaddingMode.ZERO)"
+                    )
+                    call_args.append(tvar)
+            for inode in idx_nodes:
+                ax = inode.attribute("axis")
+                part = partition_by_axis.get(ax)
+                if part is None:
+                    call_args.append(
+                        f"ct.arange({sizes[ax]}, dtype={_CT_DTYPE[inode.dtype]})"
+                    )
+                else:
+                    coord = iter_global.get(ax, "0")
+                    call_args.append(
+                        f"({coord} * {part.tile} + ct.arange({part.tile}, dtype={_CT_DTYPE[inode.dtype]}))"
+                    )
+            if group.uses_domain_valid:
+                call_args.append("physical_valid")
+            for res_name, _ in group.results:
+                if res_name in g_acc_params:
+                    call_args.append(acc_vars[res_name])
+
+            out_vars: list[str] = []
+            for res_name, _ in group.results:
+                if res_name in g_acc_params:
+                    out_vars.append(acc_vars[res_name])
+                else:
+                    out_vars.append(f"p2part_{res_name.replace('.', '_')}")
+            out_lhs = f"{out_vars[0]}," if len(out_vars) == 1 else ", ".join(out_vars)
+            klines.append(f"{indent}{out_lhs} = {fn_name}({', '.join(call_args)})")
+            for (res_name, _), ovar in zip(group.results, out_vars, strict=True):
+                if res_name not in g_acc_params:
+                    klines.append(f"{indent}{acc_vars[res_name]} = {acc_vars[res_name]} + {ovar}")
+
+            # Epilogue store / chunk-level accumulate.
+            for res_name, res_nid in group.results:
+                dest = res_name.removeprefix("partial_grad_input.")
+                res_node = region.nodes[res_nid]
+                grad_buf = f"grad_{dest.replace('.', '_')}"
+                g_indices = _tile_indices(res_node.axes, g_global, tiles)
+                g_shape = _shape(res_node.axes, sizes, tiles)
+                avar = acc_vars[res_name]
+                if mode == "direct":
+                    val_expr = (
+                        f"({avar}).astype({_CT_DTYPE[res_node.dtype]})"
+                        if acc_dtypes[res_name] != res_node.dtype
+                        else avar
+                    )
+                    klines.append(
+                        f"    ct.store({grad_buf}, {_tuple(g_indices)}, {val_expr})"
+                    )
+                elif mode == "first":
+                    klines.append(
+                        f"    ct.store({grad_buf}, {_tuple(g_indices)}, {avar})"
+                    )
+                else:
+                    pvar = f"prev_{dest.replace('.', '_')}"
+                    klines.append(
+                        f"    {pvar} = ct.load({grad_buf}, {_tuple(g_indices)}, "
+                        f"{_tuple(g_shape)}, padding_mode=ct.PaddingMode.ZERO)"
+                    )
+                    klines.append(
+                        f"    ct.store({grad_buf}, {_tuple(g_indices)}, {pvar} + {avar})"
+                    )
+            return "\n".join(klines)
+
+        if not is_chunked_k:
+            sections.append(_emit_s2_kernel(s2_stage.name, mode="direct"))
+        else:
+            sections.append(_emit_s2_kernel(f"{s2_stage.name}_first", mode="first"))
+            sections.append(_emit_s2_kernel(f"{s2_stage.name}_accum", mode="accum"))
+
+    return "\n\n".join(sections)
+
+
 def emit_cutile_backward_source(
     specialized: SpecializedSchedule,
 ) -> str:
@@ -1315,6 +2384,19 @@ def emit_cutile_backward_source(
     problem = specialized.program
     plan = specialized.implementation
     sizes = dict(specialized.shape)
+    if len(plan.stages) > 2 and any(b.name == "frontier_chunk" for b in plan.buffers):
+        embed = plan.stages[0]
+        stage1 = plan.stages[1]
+        stage2_stages = plan.stages[2:]
+        source = "\n\n".join(
+            (
+                "import cuda.tile as ct",
+                _emit_embed_stage(problem, embed, sizes),
+                _emit_chunked_frontier_backward(problem, stage1, stage2_stages, sizes),
+            )
+        )
+        compile(source, "<generated-cutile-backward>", "exec")
+        return source
     if len(plan.stages) != 2:
         raise NotImplementedError("backward emission expects embed and finalize stages")
     embed, finalize = plan.stages

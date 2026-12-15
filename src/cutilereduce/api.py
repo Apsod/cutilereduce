@@ -31,6 +31,7 @@ def compile(
         max_candidates=max_candidates,
         parameter_domains=parameter_domains,
         candidates=[candidate] if candidate is not None else None,
+        stagewise=candidate is None,
         precision=precision,
     )
     return compile_report(report, candidate=candidate)

@@ -322,6 +322,8 @@ def test_cutile_tier2_bf16_2d_mma_where_folding_and_combine_peeling():
     assert "ct.zeros((64, 64), ct.float32)" in bf16_fwd
     assert "ct.zeros((1, 64, 64), ct.float32)" not in bf16_fwd
     assert bf16_bwd.count("(accumulator_value).astype(ct.bfloat16)") == 1
+    assert "ct.arange(64, dtype=ct.int32)" in bf16_bwd
+    assert "ct.arange(64)" not in bf16_bwd
     assert "= True" not in bf16_fwd
 
     # 2. Full-domain xentropy backward: no constant-True where masks

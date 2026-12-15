@@ -270,11 +270,24 @@ def specialize_cutile_schedule(
     if not target.supports_schedule(template.name):
         raise NotImplementedError(f"CuTile target does not support {template.name!r}")
     scheduled_axes = (*program.spec.batch_axes, *program.spec.fold_axes)
-    effective_tiles = target.bind_tiles(sizes, scheduled_axes, tiles)
+    inner_axes = program.spec.resolved_inner_axes
+    supplied = dict(tiles or {})
+    outer_tiles = {a: supplied[a] for a in scheduled_axes if a in supplied}
+    effective_tiles = target.bind_tiles(sizes, scheduled_axes, outer_tiles or None)
+    for axis in inner_axes:
+        if axis in supplied:
+            t_val = supplied[axis]
+            if type(t_val) is not int or t_val <= 0 or t_val > sizes[axis]:
+                raise ValueError(f"invalid inner tile {t_val!r} for axis {axis!r}")
+            if t_val < sizes[axis]:
+                effective_tiles[axis] = t_val
     parameters: list[tuple[str, int]] = [
         (f"tile.{axis}", effective_tiles[axis])
         for axis in (*program.spec.batch_axes, *program.spec.fold_axes)
     ]
+    for axis in inner_axes:
+        if axis in effective_tiles:
+            parameters.append((f"tile.{axis}", effective_tiles[axis]))
     if template.name in {"partial_fold", "partial_scan_checkpoints"}:
         target.require("multi_stage")
         if mode is FoldMode.FULL:
@@ -376,11 +389,21 @@ def _build_tiled_backward_plan(
         problem,
         sizes,
         loop_axis=loop_axis,
-        tiles=tiles,
+        tiles={a: tiles[a] for a in (*problem.spec.batch_axes, *problem.spec.fold_axes) if a in tiles},
         program_axes=program_axes,
         loop_programs=loop_programs,
     )
     finalize = replace(lower_backward_stage(scheduled), name="finalize_map_vjp")
+    inner_partitions = tuple(
+        AxisPartition(axis, sizes[axis], tiles[axis], 1)
+        for axis in problem.spec.resolved_inner_axes
+        if axis in tiles and tiles[axis] < sizes[axis]
+    )
+    if inner_partitions:
+        finalize = replace(
+            finalize,
+            partitions=(*finalize.effective_partitions, *inner_partitions),
+        )
     buffer = TiledBuffer(
         "accumulator",
         tuple(
@@ -395,6 +418,255 @@ def _build_tiled_backward_plan(
     )
 
 
+def _build_chunked_frontier_backward_plan(
+    problem: FoldProgram,
+    sizes: dict[str, int],
+    *,
+    tiles: dict[str, int],
+    chunks: dict[str, int],
+    tiled_inner: tuple[str, ...],
+) -> TiledPlan:
+    """Build a multi-stage backward TiledPlan: embed -> Stage 1 frontier -> Stage 2 groups."""
+    from cutilereduce.ir.facts import build_chunked_frontier_plan
+    from cutilereduce.ir.passes import (
+        realize_contraction_precision,
+        specialize_full_domain,
+    )
+
+    if problem.embed_output_vjp is None or problem.map_finalize_map_vjp is None:
+        raise ValueError("backward scheduling requires embed and finalize regions")
+    if problem.requires_prefix:
+        raise NotImplementedError(
+            "chunked-frontier backward does not support ordered prefix schedules"
+        )
+    embed_region = problem.embed_output_vjp
+    next_id = 0
+
+    def value(name: str, region_obj, node_id: int) -> ScheduledValue:
+        nonlocal next_id
+        node = region_obj.nodes[node_id]
+        result = ScheduledValue(next_id, name, TensorSignature(node.axes, node.dtype))
+        next_id += 1
+        return result
+
+    embed_bindings = tuple(
+        TileBinding(
+            name,
+            embed_region.nodes[node_id].axes,
+            embed_region.nodes[node_id].dtype,
+            tuple(
+                axis
+                for axis in problem.spec.batch_axes
+                if axis in embed_region.nodes[node_id].axes
+            ),
+        )
+        for name, node_id in embed_region.arguments
+    )
+    embed_params = tuple(
+        value(name, embed_region, node_id) for name, node_id in embed_region.arguments
+    )
+    embed_results = tuple(
+        value(name, embed_region, node_id) for name, node_id in embed_region.results
+    )
+    embed = TiledStage(
+        "embed_output_vjp",
+        tuple(
+            ScheduledAxis(
+                axis,
+                min(tiles.get(axis, sizes[axis]), sizes[axis]),
+                sizes[axis],
+            )
+            for axis in problem.spec.batch_axes
+        ),
+        embed_bindings,
+        embed_params,
+        (),
+        None,
+        (
+            ScheduledOperation(
+                "call_region",
+                embed_params,
+                embed_results,
+                (("region", "embed_output_vjp"),),
+            ),
+        ),
+        tuple(
+            ScheduledOperation("store", (item,), (), (("destination", item.name),))
+            for item in embed_results
+        ),
+        tuple(
+            AxisPartition(
+                axis,
+                sizes[axis],
+                min(tiles.get(axis, sizes[axis]), sizes[axis]),
+                math.ceil(
+                    sizes[axis] / min(tiles.get(axis, sizes[axis]), sizes[axis])
+                ),
+            )
+            for axis in problem.spec.batch_axes
+        ),
+    )
+
+    outer_axes = (*problem.spec.batch_axes, *problem.spec.fold_axes)
+    finalize_region = realize_contraction_precision(problem.map_finalize_map_vjp)
+    if all(sizes[a] % tiles[a] == 0 for a in outer_axes):
+        finalize_region = specialize_full_domain(finalize_region)
+    bwd_globals = frozenset(
+        name for name, _ in finalize_region.arguments if not name.startswith("prefix.")
+    )
+    cf_plan = build_chunked_frontier_plan(
+        finalize_region, outer_axes, tiled_inner, global_arguments=bwd_globals
+    )
+
+    s1_bindings = tuple(
+        TileBinding(
+            name,
+            finalize_region.nodes[node_id].axes,
+            finalize_region.nodes[node_id].dtype,
+            tuple(a for a in outer_axes if a in finalize_region.nodes[node_id].axes),
+        )
+        for name, node_id in finalize_region.arguments
+    )
+    s1_params = tuple(
+        value(name, finalize_region, node_id)
+        for name, node_id in finalize_region.arguments
+    )
+    chunk_items = tuple((a, chunks[a]) for a in outer_axes)
+    s1_partitions = tuple(
+        AxisPartition(
+            a, sizes[a], tiles[a], math.ceil(chunks[a] / tiles[a])
+        )
+        for a in outer_axes
+    ) + tuple(
+        AxisPartition(d, sizes[d], tiles[d], 1) for d in tiled_inner
+    )
+    stage1 = TiledStage(
+        "map_finalize_frontier",
+        tuple(ScheduledAxis(a, tiles[a], sizes[a]) for a in outer_axes),
+        s1_bindings,
+        s1_params,
+        (),
+        None,
+        (
+            ScheduledOperation(
+                "chunked_frontier_stage1",
+                s1_params,
+                (),
+                (
+                    ("region", "map_finalize_map_vjp"),
+                    ("chunks", chunk_items),
+                    ("tiled_inner", tiled_inner),
+                    (
+                        "stage1_destinations",
+                        tuple(
+                            r.removeprefix("partial_grad_input.")
+                            for r, _ in cf_plan.stage1_results
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        (),
+        s1_partitions,
+    )
+
+    stage2_stages: list[TiledStage] = []
+    arg_name_by_id = {nid: name for name, nid in finalize_region.arguments}
+    for g_idx, group in enumerate(cf_plan.stage2_groups):
+        used_arg_ids = (*group.untiled_arg_ids, *group.tiled_arg_ids)
+        g_bindings = tuple(
+            TileBinding(
+                arg_name_by_id[aid],
+                finalize_region.nodes[aid].axes,
+                finalize_region.nodes[aid].dtype,
+                tuple(
+                    a
+                    for a in (*group.grid_outer_axes, *group.grid_inner_axes)
+                    if a in finalize_region.nodes[aid].axes
+                ),
+            )
+            for aid in used_arg_ids
+        )
+        g_params = tuple(
+            value(arg_name_by_id[aid], finalize_region, aid) for aid in used_arg_ids
+        )
+        g_partitions = tuple(
+            AxisPartition(
+                a,
+                sizes[a],
+                tiles[a],
+                math.ceil(chunks[a] / tiles[a]) if a in group.grid_outer_axes else 1,
+            )
+            for a in outer_axes
+        ) + tuple(
+            AxisPartition(
+                d,
+                sizes[d],
+                tiles[d],
+                math.ceil(sizes[d] / tiles[d]) if d in group.grid_inner_axes else 1,
+            )
+            for d in tiled_inner
+        )
+        destinations = tuple(
+            r.removeprefix("partial_grad_input.") for r, _ in group.results
+        )
+        stage2_stages.append(
+            TiledStage(
+                group.name,
+                tuple(
+                    ScheduledAxis(a, tiles[a], sizes[a])
+                    for a in (*group.grid_outer_axes, *group.grid_inner_axes)
+                ),
+                g_bindings,
+                g_params,
+                (),
+                None,
+                (
+                    ScheduledOperation(
+                        "chunked_frontier_stage2",
+                        g_params,
+                        (),
+                        (
+                            ("group_index", g_idx),
+                            ("chunks", chunk_items),
+                            ("tiled_inner", tiled_inner),
+                            ("grid_outer", group.grid_outer_axes),
+                            ("grid_inner", group.grid_inner_axes),
+                            ("k_outer", group.k_outer_axes),
+                            ("frontier_ids", group.frontier_ids),
+                            ("destinations", destinations),
+                        ),
+                    ),
+                ),
+                (),
+                g_partitions,
+            )
+        )
+
+    acc_buffer = TiledBuffer(
+        "accumulator",
+        tuple(
+            (name, item.signature)
+            for (name, _), item in zip(embed_region.results, embed_results, strict=True)
+        ),
+    )
+    frontier_buffer = TiledBuffer(
+        "frontier_chunk",
+        tuple(
+            (f"frontier.{fv.node_id}", TensorSignature(fv.axes, fv.storage_dtype))
+            for fv in cf_plan.frontier_values
+        ),
+    )
+    deps = [StageDependency(embed.name, stage1.name, acc_buffer.name)]
+    for s2 in stage2_stages:
+        deps.append(StageDependency(stage1.name, s2.name, frontier_buffer.name))
+    return TiledPlan(
+        (embed, stage1, *stage2_stages),
+        (acc_buffer, frontier_buffer),
+        tuple(deps),
+    )
+
+
 def specialize_cutile_backward_schedule(
     program: FoldProgram,
     template,
@@ -405,6 +677,8 @@ def specialize_cutile_backward_schedule(
     loop_programs: int = 1,
     program_axes: tuple[str, ...] | None = None,
     target: ExecutionTarget | None = None,
+    backward_frontier: int = 1,
+    chunks: dict[str, int] | None = None,
 ) -> SpecializedSchedule:
     """Bind a backward template to CuTile dimensions and a concrete stage DAG."""
     from cutilereduce.planning.templates import build_schedule_space
@@ -431,7 +705,60 @@ def specialize_cutile_backward_schedule(
     if not target.supports_schedule(template.name):
         raise NotImplementedError(f"CuTile target does not support {template.name!r}")
     scheduled_axes = (*program.spec.batch_axes, *program.spec.fold_axes)
-    effective_tiles = target.bind_tiles(sizes, scheduled_axes, tiles)
+    inner_axes = program.spec.resolved_inner_axes
+    supplied = dict(tiles or {})
+    outer_tiles = {a: supplied[a] for a in scheduled_axes if a in supplied}
+    effective_tiles = target.bind_tiles(sizes, scheduled_axes, outer_tiles or None)
+    if backward_frontier == 2:
+        from cutilereduce.planning.analysis import tilable_inner_axes
+
+        _, bwd_inner = tilable_inner_axes(program)
+        if not bwd_inner:
+            raise ValueError("chunked-frontier backward requires tilable inner axes")
+        for axis in bwd_inner:
+            t_val = supplied.get(axis, sizes[axis])
+            if type(t_val) is not int or t_val <= 0 or t_val > sizes[axis]:
+                raise ValueError(f"invalid inner tile {t_val!r} for axis {axis!r}")
+            effective_tiles[axis] = t_val
+        supplied_chunks = dict(chunks or {})
+        effective_chunks: dict[str, int] = {}
+        for axis in scheduled_axes:
+            c_val = supplied_chunks.get(axis, sizes[axis])
+            if type(c_val) is not int or c_val < effective_tiles[axis] or c_val > sizes[axis]:
+                raise ValueError(f"invalid chunk size {c_val!r} for axis {axis!r}")
+            if c_val < sizes[axis] and c_val % effective_tiles[axis] != 0:
+                raise ValueError(
+                    f"chunk size {c_val} for axis {axis!r} must be a multiple of tile {effective_tiles[axis]}"
+                )
+            effective_chunks[axis] = c_val
+        implementation = _build_chunked_frontier_backward_plan(
+            program,
+            sizes,
+            tiles=effective_tiles,
+            chunks=effective_chunks,
+            tiled_inner=bwd_inner,
+        )
+        parameters = (
+            tuple((f"tile.{axis}", value) for axis, value in effective_tiles.items())
+            + (("backward_frontier", 2),)
+            + tuple((f"chunk.{axis}", value) for axis, value in effective_chunks.items())
+        )
+        return SpecializedSchedule(
+            program,
+            template,
+            target,
+            tuple((axis, sizes[axis]) for axis in program.spec.axes),
+            parameters,
+            implementation,
+        )
+
+    for axis in inner_axes:
+        if axis in supplied:
+            t_val = supplied[axis]
+            if type(t_val) is not int or t_val <= 0 or t_val > sizes[axis]:
+                raise ValueError(f"invalid inner tile {t_val!r} for axis {axis!r}")
+            if t_val < sizes[axis]:
+                effective_tiles[axis] = t_val
     implementation = _build_tiled_backward_plan(
         program,
         sizes,

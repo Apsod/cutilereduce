@@ -27,6 +27,7 @@ class StageKind(Enum):
     MAP_FOLD = "map_fold"
     SCAN = "scan"
     MAP_SCAN = "map_scan"
+    CHUNKED_FRONTIER = "chunked_frontier"
 
 
 class FoldMode(Enum):
@@ -120,6 +121,7 @@ class MapFoldStage:
     direction: str = "forward"
     outputs: tuple[StageOutput, ...] = ()
     tiled_stage: TiledStage | None = None
+    inner_tiles: tuple[tuple[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         _positive(self.partitions, "map-fold partitions")
@@ -141,6 +143,7 @@ class MapScanStage:
     direction: str = "backward"
     outputs: tuple[StageOutput, ...] = ()
     tiled_stage: TiledStage | None = None
+    inner_tiles: tuple[tuple[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         _positive(self.partitions, "map-scan partitions")
@@ -150,8 +153,25 @@ class MapScanStage:
         return StageKind.MAP_SCAN
 
 
+@dataclass(frozen=True)
+class ChunkedFrontierStage:
+    """Two-stage chunked-frontier backward inside a serial outer-chunk loop."""
+
+    name: str
+    region: str
+    chunk_axes: tuple[ScheduledAxis, ...]
+    outer_tiles: tuple[tuple[str, Any], ...]
+    inner_tiles: tuple[tuple[str, Any], ...]
+    direction: str = "backward"
+    tiled_stages: tuple[TiledStage, ...] = ()
+
+    @property
+    def kind(self) -> StageKind:
+        return StageKind.CHUNKED_FRONTIER
+
+
 type PrimitiveStage = (
-    MapStage | FoldStage | MapFoldStage | ScanStage | MapScanStage
+    MapStage | FoldStage | MapFoldStage | ScanStage | MapScanStage | ChunkedFrontierStage
 )
 
 
@@ -361,6 +381,7 @@ def build_standard_primitive_plan(
 
 
 __all__ = [
+    "ChunkedFrontierStage",
     "FoldMode",
     "FoldStage",
     "MapFoldStage",

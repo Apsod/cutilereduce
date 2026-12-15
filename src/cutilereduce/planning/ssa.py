@@ -275,6 +275,11 @@ def lower_forward_stage(
         AxisPartition(axis_name, sizes[axis_name], axis(axis_name).tile, axis(axis_name).count)
         for axis_name in owner_names
     )
+    inner_partitions = tuple(
+        AxisPartition(axis_name, sizes[axis_name], tiles[axis_name], 1)
+        for axis_name in problem.spec.resolved_inner_axes
+        if axis_name in tiles and tiles[axis_name] < sizes[axis_name]
+    )
 
     if full_fold:
         folded_state = tuple(
@@ -321,7 +326,8 @@ def lower_forward_stage(
                     sizes[fold_axis_name],
                     1,
                 ),
-            ),
+            )
+            + inner_partitions,
         )
 
     identity_outputs = tuple(
@@ -422,7 +428,8 @@ def lower_forward_stage(
                 axis(fold_axis_name).tile,
                 1,
             ),
-        ),
+        )
+        + inner_partitions,
     )
 
 

@@ -8,6 +8,7 @@ from typing import Any
 from cutilereduce.ir.core import TensorRegion
 from cutilereduce.compiler.operator import FoldProgram
 from cutilereduce.planning.primitives import (
+    ChunkedFrontierStage,
     FoldMode,
     FoldStage,
     MapFoldStage,
@@ -1024,6 +1025,150 @@ def _execute_primitive_stages(
                             gradients[in_name][g_idx] = contrib
                         else:
                             gradients[in_name][g_idx] += contrib
+        elif isinstance(stage, ChunkedFrontierStage) and stage.direction == "backward":
+            from cutilereduce.ir.facts import (
+                build_chunked_frontier_plan,
+                extract_chunked_frontier_subregions,
+            )
+
+            finalize_region = getattr(problem, stage.region)
+            if finalize_region is None:
+                raise ValueError(
+                    "backward PrimitivePlan is missing its finalize region"
+                )
+            outer_axes = tuple(ax.axis for ax in stage.chunk_axes)
+            tiled_inner = tuple(a for a, _ in stage.inner_tiles)
+            bwd_globals = frozenset(
+                name
+                for name, _ in finalize_region.arguments
+                if not name.startswith("prefix.")
+            )
+            cf_plan = build_chunked_frontier_plan(
+                finalize_region,
+                outer_axes,
+                tiled_inner,
+                global_arguments=bwd_globals,
+            )
+            p1_region, s2_regions = extract_chunked_frontier_subregions(
+                finalize_region, cf_plan
+            )
+            frontier_by_id = cf_plan.frontier_by_id()
+            chunk_sizes_map = {ax.axis: ax.tile for ax in stage.chunk_axes}
+            results_map = dict(finalize_region.results)
+
+            # Determine which outputs accumulate across multiple chunks.
+            accumulated_grads: set[str] = set()
+            for group in cf_plan.stage2_groups:
+                if any(chunk_sizes_map[k] < sizes[k] for k in group.k_outer_axes):
+                    for res_name, _ in group.results:
+                        if res_name.startswith("partial_grad_input."):
+                            accumulated_grads.add(
+                                res_name.removeprefix("partial_grad_input.")
+                            )
+
+            gradients = {}
+            fp32_accum_cast: dict[str, Any] = {}
+            for in_name, spec in problem.spec.inputs.items():
+                if not spec.differentiable:
+                    continue
+                if f"partial_grad_input.{in_name}" not in results_map:
+                    continue
+                if in_name in accumulated_grads and spec.dtype in {"bfloat16", "float16"}:
+                    gradients[in_name] = torch.empty(
+                        inputs[in_name].shape, dtype=torch.float32, device=device
+                    )
+                    fp32_accum_cast[in_name] = inputs[in_name].dtype
+                else:
+                    gradients[in_name] = torch.empty_like(inputs[in_name])
+
+            def _gather_region_args(region_obj, locs, frontier_tensors=None):
+                gathered: dict[str, Any] = {}
+                for arg_name, nid in region_obj.arguments:
+                    arg_axes = region_obj.nodes[nid].axes
+                    if frontier_tensors is not None and arg_name in frontier_tensors:
+                        gathered[arg_name] = frontier_tensors[arg_name]
+                    elif arg_name.startswith("accumulator."):
+                        assert problem.embed_output_vjp is not None
+                        acc_node = problem.embed_output_vjp.nodes[
+                            dict(problem.embed_output_vjp.results)[arg_name]
+                        ]
+                        src = slice_tensor(accumulator[arg_name], acc_node.axes, locs)
+                        gathered[arg_name] = _align(src, acc_node.axes, arg_axes)
+                    else:
+                        src = slice_tensor(
+                            inputs[arg_name],
+                            problem.spec.inputs[arg_name].axes,
+                            locs,
+                        )
+                        gathered[arg_name] = _align(
+                            src, problem.spec.inputs[arg_name].axes, arg_axes
+                        )
+                return gathered
+
+            chunk_ranges = tuple(_ranges(ax) for ax in stage.chunk_axes)
+            for chunk_spans in itertools.product(*chunk_ranges):
+                chunk_loc = {
+                    ax.axis: span
+                    for ax, span in zip(stage.chunk_axes, chunk_spans, strict=True)
+                }
+                chunk_step_sizes = sizes | {
+                    a: sz for a, (_, sz) in chunk_loc.items()
+                }
+                chunk_origins = {a: s for a, (s, _) in chunk_loc.items()}
+
+                p1_args = _gather_region_args(p1_region, chunk_loc)
+                p1_out = _execute_region(
+                    p1_region,
+                    p1_args,
+                    axis_origins=chunk_origins,
+                    axis_sizes=chunk_step_sizes,
+                )
+                frontier_tensors: dict[str, Any] = {}
+                for res_name, val in p1_out.items():
+                    if res_name.startswith("frontier."):
+                        fid = int(res_name.split(".", 1)[1])
+                        fv = frontier_by_id[fid]
+                        frontier_tensors[res_name] = val.to(dtypes[fv.storage_dtype])
+                    elif res_name.startswith("partial_grad_input."):
+                        in_name = res_name.removeprefix("partial_grad_input.")
+                        g_idx = tuple(
+                            slice(chunk_loc[a][0], sum(chunk_loc[a]))
+                            if a in chunk_loc
+                            else slice(None)
+                            for a in problem.spec.inputs[in_name].axes
+                        )
+                        gradients[in_name][g_idx] = val.to(gradients[in_name].dtype)
+
+                for group in cf_plan.stage2_groups:
+                    s2_reg = s2_regions[group.name]
+                    s2_args = _gather_region_args(s2_reg, chunk_loc, frontier_tensors)
+                    s2_out = _execute_region(
+                        s2_reg,
+                        s2_args,
+                        axis_origins=chunk_origins,
+                        axis_sizes=chunk_step_sizes,
+                    )
+                    first_k_chunk = all(
+                        chunk_loc[k][0] == 0 for k in group.k_outer_axes
+                    )
+                    for res_name, val in s2_out.items():
+                        if not res_name.startswith("partial_grad_input."):
+                            continue
+                        in_name = res_name.removeprefix("partial_grad_input.")
+                        g_idx = tuple(
+                            slice(chunk_loc[a][0], sum(chunk_loc[a]))
+                            if a in chunk_loc
+                            else slice(None)
+                            for a in problem.spec.inputs[in_name].axes
+                        )
+                        contrib = val.to(gradients[in_name].dtype)
+                        if first_k_chunk:
+                            gradients[in_name][g_idx] = contrib
+                        else:
+                            gradients[in_name][g_idx] += contrib
+
+            for in_name, target_dtype in fp32_accum_cast.items():
+                gradients[in_name] = gradients[in_name].to(target_dtype)
         else:
             raise NotImplementedError(
                 f"unsupported primitive stage {stage!r}"
