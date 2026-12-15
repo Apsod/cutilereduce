@@ -24,7 +24,7 @@ order-sensitive numerics are out of scope for now.
 
 ```python
 from cutilereduce import (
-    CpuBackend, CpuTarget, FoldSpec, LogWeightedSum, PrecisionPolicy,
+    CuTileBackend, CuTileTarget, FoldSpec, LogWeightedSum, PrecisionPolicy,
     TensorSpec, compile, fold, jit_fold, tune,
 )
 from cutilereduce.algebra.lws import LWSFactor
@@ -38,14 +38,19 @@ def op(inputs):
         value=inputs["value"].cast("float32"),
     )
 
-hardware = CpuTarget.detect()  # explicit discovery at the application boundary
-backend = CpuBackend()
+hardware = CuTileTarget.detect(  # explicit discovery at the application boundary
+    contraction_flops_per_second=2.25e14,
+    scalar_ops_per_second=5.6e13,
+    transcendental_ops_per_second=7.0e12,
+    bytes_per_second=9.6e11,
+)
+backend = CuTileBackend()
 f = compile(op, sizes, backend=backend, hardware=hardware, backward=True)
 # Or shape-polymorphic cached dispatch across dynamic batch/fold extents:
 fast_op = jit_fold(op, backend=backend, hardware=hardware, backward=True)
-# Optional: analytical pruning/top-k, correctness validation, empirical selection.
+# Optional: disjoint stagewise analytical shortlist, validation, and empirical tuning.
 result = tune(op, sizes, inputs, backend=backend, hardware=hardware,
-              reference=reference, backward=True, candidate_count=20)
+              reference=reference, backward=True, candidate_count=8, per_family=2)
 ```
 
 **You never write:** backward code, tile sizes, loops, kernels, layouts, or
@@ -92,8 +97,8 @@ axis they do not eliminate, and never see batch axes, tiles, or the map.
 | Stage | Package | In → Out | Owns | Never |
 |---|---|---|---|---|
 | Trace | `compiler` | `FoldOperator` → `FoldProgram` | Symbolic regions (`map_fold`, `project_output`, `embed_output_vjp`, `map_finalize_map_vjp`), map VJPs, commutativity facts | Sizes, target, storage |
-| Optimize | `ir` | `TensorProgram` → `TensorProgram` / `RegionPlan` | Simplification, DCE, contraction discovery/views (`ContractionPlan`), `PrecisionPolicy`, tile-mask guards (`TileMaskGuard`), intra-tile fusion/liveness/buffer reuse (`RegionPlan`) | Materialization beyond declared outputs |
-| Plan | `planning` | `FoldProgram` → `ScheduleSpace` / `PrimitivePlan` | Hardware-independent templates and the 5-primitive stage vocabulary (`MapStage`, `FoldStage`, `MapFoldStage`, `ScanStage`, `MapScanStage`), owner/loop partitions, resident vs streamed inputs, store vs atomic commits | Blocks, warps, threads, SIMD |
+| Optimize | `ir` | `TensorProgram` → `TensorProgram` / `RegionPlan` | Simplification (including chained scalar constant-multiply folding), DCE, contraction discovery/views (`ContractionPlan`), `PrecisionPolicy`, tile-mask guards (`TileMaskGuard`), target-neutral `InnerAxisPlan` / `ChunkedFrontierPlan` decompositions, and intra-tile fusion/liveness/buffer reuse (`RegionPlan`) | Materialization beyond declared outputs |
+| Plan | `planning` | `FoldProgram` → `ScheduleSpace` / `PrimitivePlan` | Hardware-independent templates and the canonical primitive stage vocabulary (`MapStage`, `FoldStage`, `MapFoldStage`, `ScanStage`, `MapScanStage`, `ChunkedFrontierStage`), owner/loop partitions, resident vs streamed inputs, store vs atomic commits | Blocks, warps, threads, SIMD |
 | Specialize | `backends/<t>` | template + sizes + target → `Implementation` | Concrete tiles, program counts, buffers, `PrimitivePlan` lowering, selection | Semantics or algebra |
 | Emit / run | `backends/<t>` | `Implementation` → callable | Codegen, compilation, launch, autograd binding | Silent fallbacks |
 
@@ -141,9 +146,10 @@ pruning, empirical CPU/cuTile tuning, and saved concrete decisions. See
 | Forward: full / online | ✓ | ✓ | ✓ |
 | Forward: partial / checkpoint | ✓ | ✓ | ✓ |
 | Forward: intra-tile tree | ✓ | ✓ | ✗ |
-| Backward: prefix-free | ✓ | ✓ | ✓ |
-| Backward: prefix-dependent | ✓ | ✓ | ✓ |
-| Launch + autograd runtime | — | ✓ | ✓ |
+| Forward: inner-axis K-tiling & 2-stage chunked-frontier | ✓ | ✗ | ✓ |
+| Backward: prefix-free (single-kernel & 2-stage chunked-frontier) | ✓ | ✓ (single-kernel) | ✓ |
+| Backward: prefix-dependent (`MapScanStage`) | ✓ | ✓ | ✓ |
+| Launch + autograd runtime + stagewise tuning | — | ✓ | ✓ |
 
 Not yet supported: VJPs outside the current DSL subset; automatic derivation
 of fused fold-accumulate updates; numerical rewrite policies (strict order,
@@ -158,21 +164,23 @@ realization into `PrimitivePlan`, physical region refinements, compilation and
 an execution/timing adapter.
 
 The shared planner enumerates choices. Shared cost visitors analyze the
-canonical 5-primitive `PrimitivePlan` (`MapStage`, `FoldStage`, `MapFoldStage`,
-`ScanStage`, `MapScanStage`), combining region work/dependencies with
-repetition, storage and commits across both symbolic and concrete schedules.
-Backends specialize physical cost rules without replacing the entire costing
-system. Analytical selection retains the implementations that empirical tuning
-later compiles; emission does not independently choose a new schedule.
+canonical `PrimitivePlan` (`MapStage`, `FoldStage`, `MapFoldStage`,
+`ScanStage`, `MapScanStage`, `ChunkedFrontierStage`), combining region
+work/dependencies with repetition, storage and commits across both symbolic and
+concrete schedules. Backends specialize physical cost rules without replacing
+the entire costing system. Analytical selection retains the implementations that
+empirical tuning later compiles; emission does not independently choose a new
+schedule.
 
 Hardware descriptions are separate from model policy. `CpuTarget` describes CPU
-resources; `CuTileTarget` describes a single GPU and optional throughput data.
-`BackendModel` in `planning.analysis` holds estimator assumptions and scheduling
-capabilities. `ExecutionTarget` in `planning.target` is a low-level tile-binding
-capability record, with no cost hooks or selection methods.
+resources; `CuTileTarget` describes a single GPU (SMs, SMEM/SM, L2 size, and
+optional throughput priors). `BackendModel` in `planning.analysis` holds
+estimator assumptions and scheduling capabilities. `ExecutionTarget` in
+`planning.target` is a low-level tile-binding capability record, with no cost
+hooks or selection methods.
 
 Distributed execution and user-facing scans remain outside this milestone.
 Scope names and dependency/ownership accounting can support hierarchical
 placement later; they do not imply an implemented cluster/node/device scheduler.
-GPU runtime/source support is implemented, but this refactor's GPU execution
-remains unverified on device hardware.
+CuTile GPU execution, stagewise tuning, and FP32-checked accuracy are verified
+on RTX 5080 (`sm_120`); see [benchmarks/experimental_cutile/rtx5080/report.md](../../benchmarks/experimental_cutile/rtx5080/report.md).

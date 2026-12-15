@@ -18,11 +18,12 @@ The implementation is organized by responsibility:
 cutilereduce/
   core/               Symbolic expressions, polynomials, and accounting measures
   ir/                 Scoped tensor SSA, PrecisionPolicy, map VJPs, rewrite passes,
-                      shared RegionPlan (fusion/liveness/reuse) and ContractionPlan
+                      facts (InnerAxisPlan, ChunkedFrontierPlan), shared RegionPlan
+                      (fusion/liveness/reuse), and ContractionPlan
   algebra/            @record carriers, Monoid/FoldAlgebra definitions and fallbacks
   compiler/           FoldSpec, @fold / FoldOperator, region and backward lowering
-  planning/           Schedule templates, 5-primitive PrimitivePlan, TiledStage SSA,
-                      ownership, analytical sweeps, and stagewise tuning
+  planning/           Schedule templates, PrimitivePlan (including ChunkedFrontierStage),
+                      TiledStage SSA, ownership, analytical sweeps, and stagewise tuning
   backends/
     reference.py      Deterministic tensor-region and PrimitivePlan interpreter
     cpu/
@@ -35,10 +36,16 @@ cutilereduce/
       cost.py         Analytical schedule costs and selection
       benchmark.py    Timing and memory measurements
     cutile/
+      target.py       CuTileTarget hardware descriptor and CUDA auto-detection
+      analysis.py     CuTileCostModel (MMA, SMEM, TMA, pipelining, L2 modeling)
+      backend.py      CuTileBackend specialization, realization, and stage compilation
       schedule.py     CuTile schedule specialization into PrimitivePlan / TiledStage
-      regions.py      Tensor-region → CuTile function emission
-      codegen.py      Scheduled stages → CuTile kernels
-      runtime.py      Multi-stage launch and autograd runtime
+      stages.py       CuTile StagedPlan builders and single/multi-kernel stage runners
+      regions.py      Tensor-region → CuTile function emission (with inner K-tiling)
+      codegen.py      Scheduled stages → CuTile kernels (including chunked-frontier)
+      runtime.py      Multi-stage launch, cached chunk scratch, and autograd runtime
+      execution.py    cuda.tile.tune and L2-flushed adaptive CUDA-event timing adapter
+      tuning.py       tune_cutile and compile_cutile_candidate entry points
 ```
 
 Dependencies point from backends to planning/compiler/algebra/IR, never from
@@ -46,15 +53,18 @@ those layers to a backend. The tensor IR is independent of the fold algebra;
 algebras depend on the IR, compiler regions depend on both, and planning
 consumes the resulting operator program. Monoid fold/scan fallbacks belong to
 `algebra.lowering`, not to a target backend. The reference interpreter executes
-`PrimitivePlan` across all five stage kinds without owning backend-specific
-specialization.
+`PrimitivePlan` across all stage kinds (including `ChunkedFrontierStage`) without
+owning backend-specific specialization.
 
 Backend region emitters interpret tensor operations; scheduled emitters own
 loops, loads, stores, and gradient commits. CPU runtime execution is separate
-from source generation. CuTile provides specialization, source generation and a
-launch runtime across online/full, partial, and checkpointed schedules (with
-prefix-free and prefix-dependent backward); device execution remains unverified
-on GPU hardware in this environment.
+from source generation. CuTile provides specialization, source generation,
+`CuTileCostModel` analytical planning, `cuda.tile.tune`-backed stagewise tuning,
+and a launch runtime across online/full, partial, checkpointed, and 2-stage
+chunked-frontier schedules (with inner-axis tiling and prefix-free /
+prefix-dependent backward). GPU execution and tuning are verified on NVIDIA
+RTX 5080 (`sm_120`); see
+[report.md](../../benchmarks/experimental_cutile/rtx5080/report.md).
 
 The top-level public surface is restricted to authoring, backend/hardware
 description and shared analyze/compile/tune entry points. Advanced imports live
@@ -301,8 +311,10 @@ and optional empirical top-k tuning replace backend-specific selectors. This
 is enumeration with explicit constraints, not a general constraint solver.
 
 CuTile implements the `online` (including single-tile `FoldMode.FULL`),
-`partial_fold`, and `partial_scan_checkpoints` forward templates alongside
-prefix-free and prefix-dependent backward. Specialization binds shape and tile
+`partial_fold`, `partial_scan_checkpoints`, and 2-stage `chunked_frontier`
+forward schedules alongside prefix-free (single-stage or 2-stage
+`chunked_frontier`) and prefix-dependent backward, with inner-axis contraction
+and loop tiling (`InnerAxisPlan`). Specialization binds shape and tile
 overrides, creates a self-contained `SpecializedSchedule` backed by a
 `PrimitivePlan`, and emission consumes that object rather than separately
 supplied program, stage, and sizes:
@@ -335,8 +347,8 @@ DAG. The same wrapper is used for the CuTile backward emitter. CPU compilation
 likewise lowers its `PrimitivePlan` into a private loop nest.
 `execute_primitive_plan` and `execute_primitive_plan_with_backward` provide the
 canonical reference interpreter for tile coverage, remainder handling, carrier
-threading, and multi-stage composition across all five `PrimitivePlan` stage
-kinds.
+threading, and multi-stage composition across all `PrimitivePlan` stage kinds
+(including `ChunkedFrontierStage`).
 
 ```text
 parallel output owners:
@@ -376,12 +388,26 @@ keeps `context` and the compact target index resident while streaming class
 embeddings. Backward applies the same rule to the embedded accumulator.
 
 Backward is initially a two-stage `TiledPlan`. An `embed_output_vjp` map stage
-materializes one accumulator tile per output tile. A `finalize_map_vjp` stage
+materializes one accumulator tile per output tile (when `embed_output_vjp` is a
+pure pass-through, such as cross-entropy, the cuTile runtime aliases the
+cotangent zero-copy without launching a kernel). A `finalize_map_vjp` stage
 then reads that accumulator while traversing its owned factor tiles. Gradients
 independent of the local loop are loop-carried and committed at program end;
 factor-local gradients can commit each iteration. Shared destinations use
 explicit relaxed atomic adds, while destinations with unique ownership use
 stores. The dependency and its accumulator buffer are explicit plan objects.
+
+When an operator has wide inner or multiple non-fold dimensions (such as wide
+value heads or `attention_matmul`), a single fused forward or finalize kernel
+can exceed SMEM/register capacity. `ChunkedFrontierStage` (planned via
+`ChunkedFrontierPlan` in `ir/facts.py`) splits such a stage into an internal
+loop over chunks of the fold/outer axis: Stage 1 computes a compact frontier
+(e.g., attention scores or scalar probabilities/weights) into cached internal
+chunk scratch sized to fit in L2, and Stage 2 consumes that frontier across
+independent inner-axis tiles without re-evaluating Stage 1 or materializing the
+full-problem intermediate. In forward, Stage 2 ping-pongs scalar execution
+carriers across chunks and projects outputs on the final chunk; in backward,
+Stage 2 accumulates or atomically commits each input gradient group cleanly.
 
 Nothing in this topology denotes blocks, warps, cores, or SIMD lanes. A CPU
 backend may map owners to worker tasks, while a cuTile backend may map them to
@@ -1238,14 +1264,18 @@ Implemented:
   canonicalization, and conservative output materialization passes;
 - a stable `LogWeightedSum` lowering polymorphic over fold-axis names, ranks,
   and all untouched dependencies;
-- canonical 5-primitive `PrimitivePlan` (`MapStage`, `FoldStage`, `MapFoldStage`,
-  `ScanStage`, `MapScanStage`) shared across symbolic estimation, concrete
-  sweep costing, reference interpretation, CPU compilation, and CuTile emission;
-- concrete CPU and CuTile scheduling, analytical plan selection, and stage-wise
-  tuning;
+- canonical `PrimitivePlan` (`MapStage`, `FoldStage`, `MapFoldStage`,
+  `ScanStage`, `MapScanStage`, and `ChunkedFrontierStage`) shared across
+  symbolic estimation, concrete sweep costing, reference interpretation, CPU
+  compilation, and CuTile emission;
+- concrete CPU and CuTile scheduling, `CuTileCostModel` analytical plan
+  selection, inner-axis contraction/loop tiling (`InnerAxisPlan`), and
+  stage-wise tuning (`cuda.tile.tune.exhaustive_search` + L2-flushed adaptive
+  CUDA-event timing on GPU);
 - generated size-specialized PyTorch C++ extensions and multi-stage CuTile
-  kernels for online/full, partial, and checkpointed forward plus prefix-free
-  and prefix-dependent backward;
+  kernels for online/full, partial, checkpointed, and 2-stage chunked-frontier
+  forward plus prefix-free (single-stage or 2-stage chunked-frontier) and
+  prefix-dependent backward;
 - an explicit scheduled-backward SSA form with loop-carried local gradients,
   streamed commits, relaxed atomic adds, and liveness intervals;
 - analytical scheduled-memory accounting and separate forward/backward/full

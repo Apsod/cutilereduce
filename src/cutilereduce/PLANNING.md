@@ -80,18 +80,23 @@ explicit auxiliary-storage estimate. `tile_domain_bounds()` derives necessary
 polynomial input-residency bounds (other tile dimensions set to one) to narrow
 initial domains before enumerating full SSA/carry capacity checks. Feasibility rejection records remain in
 the sweep. Time uses a heuristic roofline with worker saturation and launch
-latency; CPU defaults are uncalibrated vector-width proxies. No cache, spilling,
-MMA instruction selection, or empirical occupancy model is currently inferred.
+latency. CPU defaults remain uncalibrated vector-width proxies; cuTile uses
+`CuTileCostModel` (`cutile_pipelined_v3`), which layers Tensor Core MMA
+`M/N/K` efficiency, SMEM residency/occupancy and overflow penalties, TMA tile
+efficiency, software-pipelined memory/compute overlap, and L2 broadcast / RMW /
+chunk-scratch hit-rate modeling on top of the shared `PrimitivePlan` accounting.
 
 The default prefix-free training search independently enumerates forward and
 backward tile domains, topology alternatives, partition counts, backward loop
-axes and loop-program counts. The tile grids form a Cartesian product, visited
+axes, loop-program counts, and (for cuTile) inner-axis tiles and 2-stage
+chunked-frontier splits. The tile grids form a Cartesian product, visited
 in cyclic diagonals so a budget does not exhaust backward variants of only the
 first forward shape. Equal stage tiles are visited first; subsequent diagonals
 decouple them. Ordered prefix/checkpoint schedules retain shared chunk layouts;
 independent checkpoint reconstruction is not implemented. CPU supports online/tree/partial/checkpoint families. cuTile supports
-online (including single-tile `FoldMode.FULL`), partial, and checkpoint forward
-families alongside prefix-free and prefix-dependent backward; intra-tile tree
+online (including single-tile `FoldMode.FULL`), partial, checkpoint, and 2-stage
+chunked-frontier forward families alongside prefix-free (single-stage or
+2-stage chunked-frontier) and prefix-dependent backward; intra-tile tree
 forward remains CPU/reference-only. Ordered backward requires compatible
 checkpoint forward. Unsupported combinations are explicit rejections.
 `sweep.truncated` reports a candidate budget cutoff; it does not mean the entire
@@ -111,8 +116,12 @@ sweep = problem.sweep(backward=True, max_candidates=256, parameter_domains={
 ```
 
 Allowed parameters are `tile.<axis>`, `backward_tile.<axis>`,
-`embed_tile.<batch-axis>`, `partition_count`, and `loop_programs`. Inner axes
-remain resident in the present backends. Floating-point contraction precision
+`embed_tile.<batch-axis>`, `partition_count`, `loop_programs`, and (for cuTile
+2-stage chunked-frontier schedules) `forward_frontier`, `forward_chunk.<axis>`,
+`backward_frontier`, and `chunk.<axis>`. Inner axes remain resident on CPU;
+cuTile tiles eligible inner contraction/loop axes via `tile.<inner>` and
+`backward_tile.<inner>` and can split wide workloads across 2-stage
+chunked-frontier kernels. Floating-point contraction precision
 is declared via `PrecisionPolicy` on the operator; changing it requires lowering
 another program. The current search does not invent precision permissions or
 carrier layouts.
@@ -131,16 +140,22 @@ provide a generator covering their own executable units and coupled choices.
 
 Each unique executable stage is compiled, validated against reference artifacts,
 and timed once. `candidate_count` limits the shortlist **per stage and interface
-class**, with forward-family diversity, rather than limiting whole training
-plans. The planner finds the compatible composition with minimum summed measured
-stage latency, validates its complete forward/VJP, and measures its complete
-execution. A failed composition is recorded and the next compatible path tried;
-individually valid stages remain reusable. `stage_measurements`, `selected_stages`,
-`mode` and `tuning_metadata` expose what was actually searched and measured.
+class**, diversifying across forward variants (`online`, `partial_fold`,
+`chunked_frontier`) and finalize variants (`chunked_frontier` vs `loop_axis`),
+rather than limiting whole training plans. The planner finds the compatible
+composition with minimum summed measured stage latency, validates its complete
+forward/VJP, and measures its complete execution. A failed composition is
+recorded and the next compatible path tried; individually valid stages remain
+reusable. `stage_measurements`, `selected_stages`, `mode` and `tuning_metadata`
+expose what was actually searched and measured.
 Stage tests use random cotangents and check upstream artifacts for mutation;
 complete-execution validation also checks output/VJP correctness. Set tolerances
-appropriate for declared precision. CPU timing uses wall time; cuTile uses
-synchronized CUDA events. Gradient accumulation buffers are freshly allocated
+appropriate for declared precision. CPU timing uses wall time. On cuTile,
+single-kernel pure-store stages delegate to `cuda.tile.tune.exhaustive_search`
+with `flush_l2=True`, while multi-kernel and atomic stages use L2-flushed
+adaptive trimmed-CI CUDA-event timing (lower `[10%..60%]` band to reject
+one-sided OS/driver preemption spikes). Internal chunk scratch buffers are
+cached per runner, while gradient accumulation buffers are freshly allocated
 and initialized for each call, and `.grad` is not accumulated across iterations.
 
 ```python
@@ -280,8 +295,9 @@ result = tune(op, sizes, inputs, backend=backend, hardware=hardware,
 ```
 
 `analyze` performs no discovery, compilation or execution. `compile` selects the
-analytical winner, or accepts an explicit candidate. `tune` analytically prunes,
-retains the top-k (20 by default, including one per forward family), validates
+analytical winner via `analyze(..., stagewise=True)` (`report.best_candidate()`),
+or accepts an explicit candidate. `tune` analytically prunes,
+retains the top-k (20 by default, diversified across stage variants), validates
 outputs/random-cotangent gradients against the reference, measures complete
 workloads and selects the fastest valid candidate. Failed candidates are recorded.
 For custom shortlists, `report.shortlist(...)`, `planning.driver.compile_report`
@@ -296,9 +312,9 @@ Backends implement `specialize`, `realize`, `compile` and `execution_adapter`:
   Backend-specific integer domains use `extra_parameter_domains`. Shared search
   contains no CPU/cuTile-name dispatch.
 - Realization fixes a candidate into an `Implementation` carrying the shared
-  5-primitive `PrimitivePlan` (`MapStage`, `FoldStage`, `MapFoldStage`,
-  `ScanStage`, `MapScanStage`, parameterized by `FoldMode`) plus optional
-  backend-private payload. Missing stage/cost rules raise explicit errors.
+  `PrimitivePlan` (`MapStage`, `FoldStage`, `MapFoldStage`, `ScanStage`,
+  `MapScanStage`, and `ChunkedFrontierStage`, parameterized by `FoldMode`) plus
+  optional backend-private payload. Missing stage/cost rules raise explicit errors.
 - Shared `analyze_primitive_plan` derives logical work, padded repetition,
   traffic, storage and commit costs from `PrimitivePlan`, applying specialized
   physical region/stage rules.
@@ -307,11 +323,12 @@ Backends implement `specialize`, `realize`, `compile` and `execution_adapter`:
 
 CPU emission and costing consume the same lowered `PrimitivePlan` choices, CPU
 loop nests (`backends/cpu/_loops.py`), and region fusion/reuse registry. cuTile
-costs its online/partial/checkpoint forward stages, saved execution/checkpoint
-buffers, embed stage, and prefix-free or prefix-dependent finalize stages
-without requiring a GPU. Both concrete sweeps use this path, including
-`PlanningProblem.sweep` when supplied a model from `cpu_analytical_target` or
-`cutile_analytical_target`.
+costs its online/partial/checkpoint/chunked-frontier forward stages, inner-axis
+tiling, L2-resident chunk scratch, saved execution/checkpoint buffers, embed
+stage, and prefix-free (single-stage or chunked-frontier) or prefix-dependent
+finalize stages without requiring a GPU. Both concrete sweeps use this path,
+including `PlanningProblem.sweep` when supplied a model from
+`cpu_analytical_target` or `cutile_analytical_target`.
 
 `PlanningProblem.estimate` constructs a symbolic `PrimitivePlan` directly from
 partially bound schedule parameters and passes it through the same
@@ -372,7 +389,10 @@ The backend returns a `StagedPlan` for a concrete schedule, through the optional
 `StagedBackend` protocol in `planning/backend.py`. This describes executable
 boundaries, not one stage per semantic tensor region. CPU currently exposes its
 fused forward driver, embed, and finalize; cuTile exposes the corresponding three
-kernel launches. Map/fold/scan/projection inside a fused driver cannot be timed or
+executable stage slots, where `partial_fold` and `chunked_frontier` forward or
+finalize stages encapsulate multi-kernel launches (and pass-through
+`embed_output_vjp` stages can alias zero-copy without launching a kernel).
+Map/fold/scan/projection inside a fused driver cannot be timed or
 selected independently through this interface. A backend exposing separate
 callable units can return finer stages without changing shared selection logic.
 

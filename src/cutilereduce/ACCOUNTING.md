@@ -54,8 +54,9 @@ required by these formulas.
 `iteration_axes` declares which axes can be partitioned among owners;
 `loop_axes` identifies serial traversal within each owner. Every serially
 traversed axis must be declared for the padded traffic formula to describe a
-complete execution. Inner dimensions can be included in iteration_axes by a
-future planner; the accounting itself does not impose legacy tile residency.
+complete execution. Inner dimensions participate in `iteration_axes` and
+`loop_axes` for inner-axis K-tiling and `ChunkedFrontierStage` output groups;
+the accounting layer itself does not impose full inner-axis residency.
 
 `ExecutionScope(name, parent)` supplies a boundary label and ancestry. For
 example, a target may name cluster/node/device or device/CTA/warp boundaries.
