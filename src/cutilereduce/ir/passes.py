@@ -480,9 +480,72 @@ def simplify_constants(program: TensorProgram) -> TensorProgram:
                     )
                     continue
                 else:
+                    # Fold multiply(multiply(a, c1), c2) -> multiply(a, c1 * c2)
+                    # for finite scalar constants (e.g. attention scale * log2(e)).
+                    folded = False
+                    for scale_val, inner_id in ((right_value, left), (left_value, right)):
+                        if (
+                            isinstance(scale_val, int | float)
+                            and not isinstance(scale_val, bool)
+                            and math.isfinite(scale_val)
+                            and nodes[inner_id].op == "multiply"
+                            and len(nodes[inner_id].inputs) == 2
+                            and nodes[inner_id].axes == old.axes
+                            and nodes[inner_id].dtype == old.dtype
+                        ):
+                            ml, mr = nodes[inner_id].inputs
+                            ml_val, mr_val = constant_value(ml), constant_value(mr)
+                            inner_x = None
+                            inner_c = None
+                            if (
+                                isinstance(mr_val, int | float)
+                                and not isinstance(mr_val, bool)
+                                and math.isfinite(mr_val)
+                                and not nodes[mr].axes
+                            ):
+                                inner_x, inner_c = ml, mr_val
+                            elif (
+                                isinstance(ml_val, int | float)
+                                and not isinstance(ml_val, bool)
+                                and math.isfinite(ml_val)
+                                and not nodes[ml].axes
+                            ):
+                                inner_x, inner_c = mr, ml_val
+                            if (
+                                inner_x is not None
+                                and inner_c is not None
+                                and nodes[inner_x].axes == old.axes
+                            ):
+                                combined = float(inner_c) * float(scale_val)
+                                if math.isfinite(combined):
+                                    const_id = len(nodes)
+                                    nodes.append(
+                                        TensorNode(
+                                            const_id,
+                                            "constant",
+                                            (),
+                                            (),
+                                            old.dtype,
+                                            (("value", combined),),
+                                        )
+                                    )
+                                    mul_id = len(nodes)
+                                    remap[old.id] = mul_id
+                                    nodes.append(
+                                        TensorNode(
+                                            mul_id,
+                                            "multiply",
+                                            (inner_x, const_id),
+                                            old.axes,
+                                            old.dtype,
+                                        )
+                                    )
+                                    folded = True
+                                    break
+                    if folded:
+                        continue
                     # Fold multiply(where(cond, a * c1, -inf), c2) -> where(cond, a * (c1 * c2), -inf)
                     # for finite positive c2 (e.g. causal attention scale * log2(e)).
-                    folded = False
                     for scale_val, where_id in ((right_value, left), (left_value, right)):
                         if (
                             isinstance(scale_val, int | float)

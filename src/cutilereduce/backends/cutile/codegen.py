@@ -29,6 +29,7 @@ from cutilereduce.planning.ssa import (
 
 from .regions import (
     _CT_DTYPE,
+    _eligible_mma_accumulator_plans,
     _eligible_mma_accumulator_results,
     _emit_phase2_group,
     _emit_region,
@@ -1125,6 +1126,16 @@ def _atomic_indices(
     return tuple(result)
 
 
+def _embed_passthrough_aliases(region: TensorRegion) -> dict[str, str]:
+    """Return ``{result_name: argument_name}`` for exact argument pass-through results."""
+    arg_name_by_id = {node_id: name for name, node_id in region.arguments}
+    return {
+        res_name: arg_name_by_id[node_id]
+        for res_name, node_id in region.results
+        if node_id in arg_name_by_id
+    }
+
+
 def _emit_embed_stage(
     problem: FoldProgram,
     stage: TiledStage,
@@ -1135,12 +1146,22 @@ def _emit_embed_stage(
     region = problem.embed_output_vjp
     if region is None:
         raise ValueError("backward plan requires embed_output_vjp")
+    aliases = _embed_passthrough_aliases(region)
     tiles = {partition.axis: partition.tile for partition in stage.effective_partitions}
+    destinations = tuple(dict(op.attributes)["destination"] for op in stage.commits)
+    materialized = tuple(
+        (index, destination, node_id)
+        for index, (destination, (_, node_id)) in enumerate(
+            zip(destinations, region.results, strict=True)
+        )
+        if destination not in aliases
+    )
+    if not materialized:
+        return ""
     helper_name = "embed_output_vjp_region"
     helper = _emit_region(helper_name, region, sizes, tiles)
-    destinations = tuple(dict(op.attributes)["destination"] for op in stage.commits)
     parameters = tuple(_identifier(binding.name) for binding in stage.bindings) + tuple(
-        f"out_{name.replace('.', '_')}" for name in destinations
+        f"out_{destination.replace('.', '_')}" for _, destination, _ in materialized
     )
     lines = [
         "@ct.kernel",
@@ -1168,9 +1189,7 @@ def _emit_embed_stage(
         )
         loaded.append(name)
     lines.append(f"    embedded = {helper_name}({', '.join(loaded)})")
-    for index, (destination, (_, node_id)) in enumerate(
-        zip(destinations, region.results, strict=True)
-    ):
+    for index, destination, node_id in materialized:
         node = region.nodes[node_id]
         indices = _tile_indices(node.axes, coordinates, tiles)
         lines.append(
@@ -1931,6 +1950,81 @@ def _emit_finalize_stage(
     return f"{helper}\n\n" + "\n".join(lines)
 
 
+def _emit_swizzled_grid_coords(
+    specs: list[tuple[str, str, str, str | None]],
+    *,
+    swizzle_group: int = 8,
+) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """Emit CTA grid coordinate unpacking with trivial-dim elision and 2D group-M swizzling.
+
+    Each spec is ``(axis_name, local_var, count_expr, off_expr_or_none)``.
+    Returns ``(lines, local_coords, global_coords)``.
+    """
+    lines: list[str] = []
+    local_coords: dict[str, str] = {}
+    global_coords: dict[str, str] = {}
+    active: list[tuple[str, str, str, str | None]] = []
+    for ax, lvar, cnt, off in specs:
+        if cnt == "1" and off is None:
+            local_coords[ax] = "0"
+            global_coords[ax] = "0"
+        else:
+            active.append((ax, lvar, cnt, off))
+
+    if not active:
+        return lines, local_coords, global_coords
+
+    lines.append("    pid = ct.bid(0)")
+    # Unpack leading batch axes linearly, then 2D group-M swizzle the final pair
+    # for L2 cache locality across shared rows/columns.
+    swizzle_pair = len(active) >= 2 and swizzle_group > 1
+    linear_part = active[:-2] if swizzle_pair else active
+    for ax, lvar, cnt, off in linear_part:
+        lines.extend(
+            (
+                f"    {lvar} = pid % {cnt}",
+                f"    pid = pid // {cnt}",
+            )
+        )
+        local_coords[ax] = lvar
+        if off is not None:
+            gvar = f"global_{ax}"
+            lines.append(f"    {gvar} = {off} + {lvar}")
+            global_coords[ax] = gvar
+        else:
+            global_coords[ax] = lvar
+
+    if swizzle_pair:
+        (ax_m, lvar_m, cnt_m, off_m), (ax_n, lvar_n, cnt_n, off_n) = active[-2], active[-1]
+        lines.extend(
+            (
+                f"    _num_pid_in_group = {swizzle_group} * {cnt_n}",
+                "    _group_id = pid // _num_pid_in_group",
+                f"    _first_pid_m = _group_id * {swizzle_group}",
+                f"    _group_size_m = ct.minimum({cnt_m} - _first_pid_m, {swizzle_group})",
+                "    _pid_in_group = pid % _num_pid_in_group",
+                f"    {lvar_m} = _first_pid_m + (_pid_in_group % _group_size_m)",
+                f"    {lvar_n} = _pid_in_group // _group_size_m",
+            )
+        )
+        local_coords[ax_m] = lvar_m
+        local_coords[ax_n] = lvar_n
+        if off_m is not None:
+            gvar_m = f"global_{ax_m}"
+            lines.append(f"    {gvar_m} = {off_m} + {lvar_m}")
+            global_coords[ax_m] = gvar_m
+        else:
+            global_coords[ax_m] = lvar_m
+        if off_n is not None:
+            gvar_n = f"global_{ax_n}"
+            lines.append(f"    {gvar_n} = {off_n} + {lvar_n}")
+            global_coords[ax_n] = gvar_n
+        else:
+            global_coords[ax_n] = lvar_n
+
+    return lines, local_coords, global_coords
+
+
 def _emit_chunked_frontier_backward(
     problem: FoldProgram,
     stage1: TiledStage,
@@ -1997,31 +2091,18 @@ def _emit_chunked_frontier_backward(
     lines1 = [
         "@ct.kernel",
         f"def {stage1.name}({', '.join(s1_params)}):",
-        "    pid = ct.bid(0)",
     ]
-    local_coords: dict[str, str] = {}
-    global_coords: dict[str, str] = {}
+    s1_grid_specs: list[tuple[str, str, str, str | None]] = []
     for a in outer_axes:
         if a in chunk_set:
-            lines1.extend(
-                (
-                    f"    local_{a} = pid % count_{a}",
-                    f"    pid = pid // count_{a}",
-                    f"    global_{a} = off_{a} + local_{a}",
-                )
-            )
-            local_coords[a] = f"local_{a}"
-            global_coords[a] = f"global_{a}"
+            s1_grid_specs.append((a, f"local_{a}", f"count_{a}", f"off_{a}"))
         else:
             tcount = (sizes[a] + tiles[a] - 1) // tiles[a]
-            lines1.extend(
-                (
-                    f"    local_{a} = pid % {tcount}",
-                    f"    pid = pid // {tcount}",
-                )
-            )
-            local_coords[a] = f"local_{a}"
-            global_coords[a] = f"local_{a}"
+            s1_grid_specs.append((a, f"local_{a}", str(tcount), None))
+    s1_grid_lines, local_coords, global_coords = _emit_swizzled_grid_coords(
+        s1_grid_specs
+    )
+    lines1.extend(s1_grid_lines)
 
     has_domain_valid = any(n.op == "domain_valid" for n in region.nodes)
     guard1 = _tile_mask_guard(problem.map_fold, partition_by_axis, global_coords)
@@ -2122,7 +2203,7 @@ def _emit_chunked_frontier_backward(
     sections.append("\n".join(lines1))
 
     # --- Helpers & Kernels 2_g: atomic-free Stage-2 output contractions ---
-    eligible_acc = _eligible_mma_accumulator_results(region, sizes, tiles)
+    eligible_acc = _eligible_mma_accumulator_plans(region, sizes, tiles)
     for g_idx, (group, s2_stage) in enumerate(
         zip(cf_plan.stage2_groups, stage2_stages, strict=True)
     ):
@@ -2132,11 +2213,19 @@ def _emit_chunked_frontier_backward(
                 f"frontier id mismatch in {s2_stage.name}: schedule={scheduled_fids} vs codegen={group.frontier_ids}"
             )
         g_acc_params: dict[str, str] = {}
+        g_mma_layout_res: set[str] = set()
+        g_acc_shapes: dict[str, tuple[int, ...]] = {}
+        g_acc_perms: dict[str, tuple[int, ...]] = {}
         g_fp32_results: set[str] = set()
         for res_name, res_nid in group.results:
             dest = res_name.removeprefix("partial_grad_input.")
             if res_name in eligible_acc:
+                _, _, _, canon_shape, out_perm = eligible_acc[res_name]
                 g_acc_params[res_name] = f"acc_{dest.replace('.', '_')}"
+                if out_perm is not None:
+                    g_mma_layout_res.add(res_name)
+                    g_acc_shapes[res_name] = canon_shape
+                    g_acc_perms[res_name] = out_perm
             if region.nodes[res_nid].dtype in {"bfloat16", "float16"}:
                 g_fp32_results.add(res_name)
 
@@ -2149,6 +2238,7 @@ def _emit_chunked_frontier_backward(
             sizes,
             tiles,
             accumulator_params=g_acc_params or None,
+            mma_layout_acc_results=g_mma_layout_res or None,
             fp32_results=g_fp32_results or None,
             frontier_ids_override=group.frontier_ids,
             untiled_arg_ids_override=group.untiled_arg_ids,
@@ -2175,41 +2265,21 @@ def _emit_chunked_frontier_backward(
             klines = [
                 "@ct.kernel",
                 f"def {kernel_name}({', '.join(s2_params)}):",
-                "    pid = ct.bid(0)",
             ]
-            g_local: dict[str, str] = {}
-            g_global: dict[str, str] = {}
+            s2_grid_specs: list[tuple[str, str, str, str | None]] = []
             for a in group.grid_outer_axes:
                 if a in chunk_set:
-                    klines.extend(
-                        (
-                            f"    local_{a} = pid % count_{a}",
-                            f"    pid = pid // count_{a}",
-                            f"    global_{a} = off_{a} + local_{a}",
-                        )
-                    )
-                    g_local[a] = f"local_{a}"
-                    g_global[a] = f"global_{a}"
+                    s2_grid_specs.append((a, f"local_{a}", f"count_{a}", f"off_{a}"))
                 else:
                     tcount = (sizes[a] + tiles[a] - 1) // tiles[a]
-                    klines.extend(
-                        (
-                            f"    local_{a} = pid % {tcount}",
-                            f"    pid = pid // {tcount}",
-                        )
-                    )
-                    g_local[a] = f"local_{a}"
-                    g_global[a] = f"local_{a}"
+                    s2_grid_specs.append((a, f"local_{a}", str(tcount), None))
             for d in group.grid_inner_axes:
                 tcount = (sizes[d] + tiles[d] - 1) // tiles[d]
-                klines.extend(
-                    (
-                        f"    program_{d} = pid % {tcount}",
-                        f"    pid = pid // {tcount}",
-                    )
-                )
-                g_local[d] = f"program_{d}"
-                g_global[d] = f"program_{d}"
+                s2_grid_specs.append((d, f"program_{d}", str(tcount), None))
+            s2_grid_lines, g_local, g_global = _emit_swizzled_grid_coords(
+                s2_grid_specs
+            )
+            klines.extend(s2_grid_lines)
 
             # Load K-invariant arguments once before the K-loop.
             resident_args: dict[int, str] = {}
@@ -2226,7 +2296,7 @@ def _emit_chunked_frontier_backward(
                     )
                     resident_args[aid] = tvar
 
-            # Initialize FP32 register accumulators.
+            # Initialize FP32 register accumulators (in MMA canonical layout if permuted).
             acc_vars: dict[str, str] = {}
             acc_dtypes: dict[str, str] = {}
             for res_name, res_nid in group.results:
@@ -2240,9 +2310,11 @@ def _emit_chunked_frontier_backward(
                 avar = f"acc_{dest.replace('.', '_')}"
                 acc_vars[res_name] = avar
                 acc_dtypes[res_name] = adtype
+                init_shape = g_acc_shapes.get(
+                    res_name, _shape(res_node.axes, sizes, tiles)
+                )
                 klines.append(
-                    f"    {avar} = ct.zeros({_tuple(_shape(res_node.axes, sizes, tiles))}, "
-                    f"{_CT_DTYPE[adtype]})"
+                    f"    {avar} = ct.zeros({_tuple(init_shape)}, {_CT_DTYPE[adtype]})"
                 )
 
             # Nested K-loop(s) over group.k_outer_axes.
@@ -2338,6 +2410,8 @@ def _emit_chunked_frontier_backward(
                 g_indices = _tile_indices(res_node.axes, g_global, tiles)
                 g_shape = _shape(res_node.axes, sizes, tiles)
                 avar = acc_vars[res_name]
+                if res_name in g_acc_perms:
+                    avar = f"ct.permute({avar}, {_tuple(g_acc_perms[res_name])})"
                 if mode == "direct":
                     val_expr = (
                         f"({avar}).astype({_CT_DTYPE[res_node.dtype]})"
@@ -2388,25 +2462,25 @@ def emit_cutile_backward_source(
         embed = plan.stages[0]
         stage1 = plan.stages[1]
         stage2_stages = plan.stages[2:]
-        source = "\n\n".join(
-            (
-                "import cuda.tile as ct",
-                _emit_embed_stage(problem, embed, sizes),
-                _emit_chunked_frontier_backward(problem, stage1, stage2_stages, sizes),
-            )
-        )
+        embed_src = _emit_embed_stage(problem, embed, sizes)
+        parts = [
+            "import cuda.tile as ct",
+            *( [embed_src] if embed_src else [] ),
+            _emit_chunked_frontier_backward(problem, stage1, stage2_stages, sizes),
+        ]
+        source = "\n\n".join(parts)
         compile(source, "<generated-cutile-backward>", "exec")
         return source
     if len(plan.stages) != 2:
         raise NotImplementedError("backward emission expects embed and finalize stages")
     embed, finalize = plan.stages
-    source = "\n\n".join(
-        (
-            "import cuda.tile as ct",
-            _emit_embed_stage(problem, embed, sizes),
-            _emit_finalize_stage(problem, finalize, sizes),
-        )
-    )
+    embed_src = _emit_embed_stage(problem, embed, sizes)
+    parts = [
+        "import cuda.tile as ct",
+        *( [embed_src] if embed_src else [] ),
+        _emit_finalize_stage(problem, finalize, sizes),
+    ]
+    source = "\n\n".join(parts)
     compile(source, "<generated-cutile-backward>", "exec")
     return source
 

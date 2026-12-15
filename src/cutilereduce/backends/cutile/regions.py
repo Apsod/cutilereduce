@@ -93,6 +93,7 @@ def _contract(
     tiles: dict[str, int],
     *,
     accumulator_expr: str | None = None,
+    acc_in_mma_layout: bool = False,
     cast_cache: dict[tuple[str, str], str] | None = None,
     lines: list[str] | None = None,
     indent: str = "    ",
@@ -200,7 +201,9 @@ def _contract(
     rhs = render_operand(inputs[1], plan.rhs)
     if node.op == "contract_accumulate":
         accumulator = f"ct.reshape({inputs[2]}, {_tuple(plan.matrix_shape)})"
-    elif accumulator_expr is not None and plan.output_permutation is None:
+    elif accumulator_expr is not None and (
+        plan.output_permutation is None or acc_in_mma_layout
+    ):
         accumulator = f"ct.reshape({accumulator_expr}, {_tuple(plan.matrix_shape)})"
     else:
         accumulator = f"ct.zeros({_tuple(plan.matrix_shape)}, {_CT_DTYPE[node.dtype]})"
@@ -209,9 +212,10 @@ def _contract(
     if plan.output_permutation is not None:
         if plan.canonical_shape != plan.matrix_shape:
             result = f"ct.reshape({result}, {_tuple(plan.canonical_shape)})"
-        result = f"ct.permute({result}, {_tuple(plan.output_permutation)})"
-        if accumulator_expr is not None:
-            result = f"({accumulator_expr}) + ({result})"
+        if not acc_in_mma_layout:
+            result = f"ct.permute({result}, {_tuple(plan.output_permutation)})"
+            if accumulator_expr is not None:
+                result = f"({accumulator_expr}) + ({result})"
     elif result_shape != plan.matrix_shape:
         result = f"ct.reshape({result}, {_tuple(result_shape)})"
     return result
@@ -227,13 +231,30 @@ def _eligible_mma_accumulator_results(
     Recognizes both direct single-use ``contract`` results and ``cast(contract(...), low_dtype)``
     results so BF16/FP16 persistent carries accumulate in FP32 and cast once at store time.
     """
+    return {
+        name: (cid, acc_dtype, out_dtype)
+        for name, (cid, acc_dtype, out_dtype, _, perm) in _eligible_mma_accumulator_plans(
+            region, sizes, tiles
+        ).items()
+        if perm is None
+    }
+
+
+def _eligible_mma_accumulator_plans(
+    region: TensorRegion,
+    sizes: dict[str, int],
+    tiles: dict[str, int],
+) -> dict[str, tuple[int, str, str, tuple[int, ...], tuple[int, ...] | None]]:
+    """Return ``result_name -> (contract_id, acc_dtype, out_dtype, canonical_shape, output_perm)``."""
     users: dict[int, int] = {}
     for node in region.nodes:
         for inp in node.inputs:
             users[inp] = users.get(inp, 0) + 1
     local_sizes = {axis: tiles.get(axis, sizes[axis]) for axis in sizes}
     local_sizes.update(tiles)
-    eligible: dict[str, tuple[int, str, str]] = {}
+    eligible: dict[
+        str, tuple[int, str, str, tuple[int, ...], tuple[int, ...] | None]
+    ] = {}
     for name, node_id in region.results:
         if users.get(node_id, 0) != 0:
             continue
@@ -262,8 +283,13 @@ def _eligible_mma_accumulator_results(
             squeeze_unit_axes=True,
             allow_lhs_transpose=True,
         )
-        if plan.output_permutation is None:
-            eligible[name] = (contract_node.id, contract_node.dtype, result_node.dtype)
+        eligible[name] = (
+            contract_node.id,
+            contract_node.dtype,
+            result_node.dtype,
+            plan.canonical_shape,
+            plan.output_permutation,
+        )
     return eligible
 
 
@@ -322,6 +348,7 @@ def _emit_node_expr(
     lines: list[str],
     *,
     accumulator_expr: str | None = None,
+    acc_in_mma_layout: bool = False,
     cast_cache: dict[tuple[str, str], str] | None = None,
     indent: str = "    ",
 ) -> str:
@@ -481,6 +508,7 @@ def _emit_node_expr(
                 sizes,
                 tiles,
                 accumulator_expr=accumulator_expr,
+                acc_in_mma_layout=acc_in_mma_layout,
                 cast_cache=cast_cache,
                 lines=lines,
                 indent=indent,
@@ -508,36 +536,67 @@ def _emit_k_reduction_site(
     variable = f"v{node.id}"
     out_shape = _shape(node.axes, sizes, tiles)
     ct_dtype = _CT_DTYPE[node.dtype]
-    if node.op == "contract_accumulate":
-        acc_src = _aligned(
-            values[node.inputs[2]],
-            region.nodes[node.inputs[2]].axes,
-            node.axes,
-            sizes,
-            tiles,
-        )
-        lines.append(f"    {variable} = {acc_src}")
-    elif external_acc is not None:
-        lines.append(f"    {variable} = {external_acc}")
-    elif node.op == "reduce_max":
-        lines.append(
-            f"    {variable} = ct.full({_tuple(out_shape)}, float('-inf'), {ct_dtype})"
-        )
-    else:
-        lines.append(
-            f"    {variable} = ct.zeros({_tuple(out_shape)}, {ct_dtype})"
-            if out_shape
-            else f"    {variable} = ct.full((), 0.0, {ct_dtype})"
-        )
+
+    # Check if a K-tiled contraction has an output permutation so we can
+    # accumulate in-place in MMA canonical layout and permute once after the loop.
+    mma_perm: tuple[int, ...] | None = None
+    mma_var = variable
+    if node.op == "contract" and external_acc is None:
+        partition = _attribute(node, "contraction_axes")
+        if isinstance(partition, ContractionAxes) and (
+            partition.lhs_free or partition.rhs_free
+        ):
+            local_sizes = {axis: tiles.get(axis, sizes[axis]) for axis in sizes}
+            local_sizes.update(tiles)
+            cplan = plan_contraction(
+                node,
+                [region.nodes[i] for i in node.inputs],
+                local_sizes,
+                squeeze_unit_batch=True,
+                squeeze_unit_axes=True,
+                allow_lhs_transpose=True,
+            )
+            if cplan.output_permutation is not None:
+                mma_perm = cplan.output_permutation
+                mma_var = f"{variable}_mma"
+                lines.append(
+                    f"    {mma_var} = ct.zeros({_tuple(cplan.canonical_shape)}, {ct_dtype})"
+                )
+
+    if mma_perm is None:
+        if node.op == "contract_accumulate":
+            acc_src = _aligned(
+                values[node.inputs[2]],
+                region.nodes[node.inputs[2]].axes,
+                node.axes,
+                sizes,
+                tiles,
+            )
+            lines.append(f"    {variable} = {acc_src}")
+        elif external_acc is not None:
+            lines.append(f"    {variable} = {external_acc}")
+        elif node.op == "reduce_max":
+            lines.append(
+                f"    {variable} = ct.full({_tuple(out_shape)}, float('-inf'), {ct_dtype})"
+            )
+        else:
+            lines.append(
+                f"    {variable} = ct.zeros({_tuple(out_shape)}, {ct_dtype})"
+                if out_shape
+                else f"    {variable} = ct.full((), 0.0, {ct_dtype})"
+            )
 
     indent = "    "
     k_loop_vars: dict[str, str] = {}
     for k_ax in site.k_axes:
-        k_var = f"inner_{k_ax}_{node.id}"
-        k_loop_vars[k_ax] = k_var
         k_count = (sizes[k_ax] + tiles[k_ax] - 1) // tiles[k_ax]
-        lines.append(f"{indent}for {k_var} in range({k_count}):")
-        indent += "    "
+        if k_count == 1:
+            k_loop_vars[k_ax] = "0"
+        else:
+            k_var = f"inner_{k_ax}_{node.id}"
+            k_loop_vars[k_ax] = k_var
+            lines.append(f"{indent}for {k_var} in range({k_count}):")
+            indent += "    "
 
     k_values: dict[int, str] = dict(values)
     k_cast_cache: dict[tuple[str, str], str] = {}
@@ -627,12 +686,15 @@ def _emit_k_reduction_site(
             [k_values[i] for i in loop_node.inputs],
             sizes,
             tiles,
-            accumulator_expr=variable,
+            accumulator_expr=mma_var,
+            acc_in_mma_layout=mma_perm is not None,
             cast_cache=k_cast_cache,
             lines=lines,
             indent=indent,
         )
-        lines.append(f"{indent}{variable} = {step_expr}")
+        lines.append(f"{indent}{mma_var} = {step_expr}")
+        if mma_perm is not None:
+            lines.append(f"    {variable} = ct.permute({mma_var}, {_tuple(mma_perm)})")
     elif node.op == "reduce_sum":
         step_expr = _emit_node_expr(
             node, region, k_values, sizes, tiles, lines, indent=indent
@@ -1006,6 +1068,7 @@ def _emit_phase2_group(
     tiles: dict[str, int],
     *,
     accumulator_params: dict[str, str] | None = None,
+    mma_layout_acc_results: set[str] | None = None,
     fp32_results: set[str] | None = None,
     frontier_ids_override: tuple[int, ...] | None = None,
     untiled_arg_ids_override: tuple[int, ...] | None = None,
@@ -1042,6 +1105,7 @@ def _emit_phase2_group(
             region, group
         )
     acc_by_node_id: dict[int, str] = {}
+    mma_layout_node_ids: set[int] = set()
     bypass_cast_results: dict[int, int] = {}
     widen_fp32_results: set[int] = set()
     acc_param_list: list[str] = []
@@ -1058,8 +1122,12 @@ def _emit_phase2_group(
                     contract_id = res_node.inputs[0]
                     acc_by_node_id[contract_id] = param_name
                     bypass_cast_results[node_id] = contract_id
+                    if mma_layout_acc_results and res_name in mma_layout_acc_results:
+                        mma_layout_node_ids.add(contract_id)
                 else:
                     acc_by_node_id[node_id] = param_name
+                    if mma_layout_acc_results and res_name in mma_layout_acc_results:
+                        mma_layout_node_ids.add(node_id)
                 acc_param_list.append(param_name)
     if fp32_results:
         for res_name, node_id in group.results:
@@ -1118,6 +1186,7 @@ def _emit_phase2_group(
             tiles,
             lines,
             accumulator_expr=acc_by_node_id.get(nid),
+            acc_in_mma_layout=nid in mma_layout_node_ids,
             cast_cache=cast_cache,
             indent="    ",
         )

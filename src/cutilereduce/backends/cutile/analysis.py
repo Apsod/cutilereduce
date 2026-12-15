@@ -138,7 +138,15 @@ class CuTileCostModel:
             (1, tasks <= self.sm_count),
             (tasks / (waves * self.sm_count), True),
         )
-        effective_util = sm_utilization * wave_efficiency * overflow_factor
+        has_mma = isinstance(tile_mma_flops, sym.Expr) or tile_mma_flops != 0
+        tma_tile_eff: Any = (
+            1
+            if has_mma
+            else sym.Min(1, sym.Max(1, residency_bytes) / 8192)
+        )
+        effective_util = (
+            sm_utilization * wave_efficiency * overflow_factor * tma_tile_eff
+        )
 
         eff_tensor_flops = self.contraction_flops_per_second * effective_util
         eff_scalar_ops = self.scalar_ops_per_second * effective_util

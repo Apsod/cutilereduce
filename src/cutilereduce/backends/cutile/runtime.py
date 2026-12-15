@@ -142,15 +142,27 @@ class CompiledCuTileFold:
 
     def embed_values(self, inputs, saved, cotangents):
         import torch
+        from .codegen import _embed_passthrough_aliases
+
         values = self._backward_values_context(inputs, saved, cotangents)
         device = inputs[0].device
         stream = torch.cuda.current_stream(device)
         assert self.backward_schedule is not None
         embed = self.backward_schedule.implementation.stages[0]
-        assert self.problem.embed_output_vjp is not None
-        accumulator = self._allocate(self.problem.embed_output_vjp, self.problem.embed_output_vjp.results, device)
-        args = tuple(values[b.name] for b in embed.bindings) + tuple(accumulator.values())
-        self._launch(embed, self.backward_module, args, stream)
+        region = self.problem.embed_output_vjp
+        assert region is not None
+        aliases = _embed_passthrough_aliases(region)
+        materialized_items = tuple(
+            (name, idx) for name, idx in region.results if name not in aliases
+        )
+        accumulator = self._allocate(region, materialized_items, device)
+        if materialized_items:
+            args = tuple(values[b.name] for b in embed.bindings) + tuple(
+                accumulator[name] for name, _ in materialized_items
+            )
+            self._launch(embed, self.backward_module, args, stream)
+        for res_name, arg_name in aliases.items():
+            accumulator[res_name] = values[arg_name]
         return accumulator
 
     def backward_values(self, inputs, saved, cotangents):
