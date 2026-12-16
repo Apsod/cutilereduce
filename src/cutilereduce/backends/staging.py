@@ -175,7 +175,20 @@ class StageFixture:
                 for x, y in zip(a, b, strict=True):
                     compare(x, y)
             elif b is not None:
-                torch.testing.assert_close(a, b, rtol=self.rtol, atol=self.atol)
+                if a.dtype == torch.uint32 and b.dtype == torch.uint32:
+                    if self.rtol == 0 and self.atol == 0:
+                        torch.testing.assert_close(a, b, rtol=0, atol=0)
+                    else:
+                        diff = (a.to(torch.int64) - b.to(torch.int64)) & 0xFFFFFFFF
+                        dist = torch.where(
+                            diff >= (1 << 31), (1 << 32) - diff, diff
+                        ).to(torch.float64) / float(1 << 32)
+                        tol = max(self.atol, self.rtol)
+                        torch.testing.assert_close(
+                            dist, torch.zeros_like(dist), rtol=0.0, atol=tol
+                        )
+                else:
+                    torch.testing.assert_close(a, b, rtol=self.rtol, atol=self.atol)
 
         for artifact in executable.spec.produces:
             compare(actual[artifact.name], context[artifact.name])

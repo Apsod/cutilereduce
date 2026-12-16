@@ -20,7 +20,13 @@ def constant(value: int | float | bool, dtype: str = "float32") -> TensorValue:
 
 
 def zeros(axes: str | tuple[str, ...], dtype: str = "float32") -> TensorValue:
-    return current_builder().full(_normalize_axes(axes), 0 if dtype.startswith("int") else (False if dtype == "bool" else 0.0), dtype)
+    return current_builder().full(
+        _normalize_axes(axes),
+        0
+        if dtype.startswith(("int", "uint"))
+        else (False if dtype == "bool" else 0.0),
+        dtype,
+    )
 
 
 def full(
@@ -59,6 +65,14 @@ def sin(value: TensorValue) -> TensorValue:
 
 def cos(value: TensorValue) -> TensorValue:
     return _resolve_builder(value).cos(value)
+
+
+def atan2(y: TensorValue, x: TensorValue | int | float) -> TensorValue:
+    return _resolve_builder(y, x).atan2(y, x)
+
+
+def floor(value: TensorValue) -> TensorValue:
+    return _resolve_builder(value).floor(value)
 
 
 def tanh(value: TensorValue) -> TensorValue:
@@ -182,6 +196,7 @@ def contract_accumulate(
 
 
 __all__ = [
+    "atan2",
     "axis_index",
     "cast",
     "clamp",
@@ -192,6 +207,7 @@ __all__ = [
     "exp",
     "exp2",
     "expm1",
+    "floor",
     "full",
     "log",
     "log1p",

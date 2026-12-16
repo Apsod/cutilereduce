@@ -409,16 +409,47 @@ def stage_candidates(problem, parameter_domains=None):
         yield from problem.candidates(backward=True, parameter_domains=embed_domains)
 
 
+def _numeric_seconds(value) -> float:
+    from cutilereduce.core import symbolic as sym
+
+    if isinstance(value, sym.Expr):
+        raise ValueError(
+            "stage ranking requires bound numeric hardware rates; "
+            "pass throughput rates to the hardware target or supply an explicit candidate="
+        )
+    return float(value)
+
+
 def estimated_time(cost, stage):
     if not stage.cost_names:
-        return float(cost.forward_seconds)
+        return _numeric_seconds(cost.forward_seconds)
     template = getattr(getattr(cost, "batch", None), "template", cost)
     indices = [i for i, s in enumerate(template.stages) if s.name in stage.cost_names]
     if len(indices) != len(stage.cost_names):
         raise ValueError("stage cost selector does not match analytical execution")
     if hasattr(cost, "stage_seconds"):
-        return cost.stage_seconds(indices)
-    return sum(float(cost.stages[i].estimated_seconds) for i in indices)
+        return _numeric_seconds(cost.stage_seconds(indices))
+    return sum(_numeric_seconds(cost.stages[i].estimated_seconds) for i in indices)
+
+
+def collect_stage_estimates(backend, program, sweep):
+    """Deduplicate accepted stages across a sweep and keep each stage's lowest estimated time."""
+    import math
+
+    unique, plan_shapes, estimates = {}, {}, {}
+    for estimate in sweep.estimates:
+        if not estimate.accepted:
+            continue
+        plan = backend.stage_plan(program, estimate.candidate).check()
+        shape = tuple((s.slot, s.direction) for s in plan.stages)
+        plan_shapes.setdefault(shape, plan)
+        for stage in plan.stages:
+            score = estimated_time(estimate.cost, stage)
+            if not math.isfinite(score) or score < 0:
+                raise ValueError("stage ranking requires finite bound estimates")
+            if stage.key not in unique or score < estimates[stage.key]:
+                unique[stage.key], estimates[stage.key] = stage, score
+    return unique, plan_shapes, estimates
 
 
 def best_compatible(plans, pools, times, excluded=()):

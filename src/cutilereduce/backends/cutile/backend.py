@@ -283,7 +283,7 @@ def _cutile_primitive_plan(program, forward, backward) -> PrimitivePlan:
         sizes=forward.shape,
         buffers=forward.implementation.buffers,
         dependencies=forward.implementation.dependencies,
-        convention="padded dense upper bounds; heuristic roofline timing; no cache model",
+        convention="CuTile pipelined MMA/SMEM/TMA/L2 analytical model",
     )
 
 

@@ -8,6 +8,7 @@ from cutilereduce import (
     AffineLWS,
     FinalizeContext,
     FoldAlgebra,
+    LogPolarComplexProduct,
     LogSumExp,
     LogWeightedSum,
     Monoid,
@@ -26,6 +27,8 @@ from cutilereduce.ir import constant, where
     [
         Add(),
         Add(("d",)),
+        LogPolarComplexProduct(),
+        LogPolarComplexProduct(("d",)),
         LogSumExp(),
         LogWeightedSum(("dv",)),
         Affine(("d",)),

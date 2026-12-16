@@ -33,23 +33,12 @@ class AnalysisReport:
             and isinstance(self.backend, StagedBackend)
         ):
             from collections import defaultdict
-            import math
             from .stage_tuning import assembled_candidate
-            from .stages import best_compatible, estimated_time
+            from .stages import best_compatible, collect_stage_estimates
 
-            unique, plan_shapes, estimates = {}, {}, {}
-            for estimate in self.sweep.estimates:
-                if not estimate.accepted:
-                    continue
-                plan = self.backend.stage_plan(self.program, estimate.candidate).check()
-                shape = tuple((s.slot, s.direction) for s in plan.stages)
-                plan_shapes.setdefault(shape, plan)
-                for stage in plan.stages:
-                    score = estimated_time(estimate.cost, stage)
-                    if not math.isfinite(score) or score < 0:
-                        raise ValueError("stage ranking requires finite bound estimates")
-                    if stage.key not in unique or score < estimates[stage.key]:
-                        unique[stage.key], estimates[stage.key] = stage, score
+            unique, plan_shapes, estimates = collect_stage_estimates(
+                self.backend, self.program, self.sweep
+            )
             if not unique:
                 raise ValueError("no legal analytical candidate")
             pools = defaultdict(list)
@@ -105,6 +94,7 @@ def analyze(
     candidates=None,
     stagewise=False,
     precision=None,
+    require_bound_rates=False,
 ):
     """Analyze without compiling or detecting hardware."""
     if candidates is not None:
@@ -117,6 +107,15 @@ def analyze(
         else operator.lower(backward=backward)
     )
     program = backend.specialize(lowered, hardware, sizes=sizes)
+    if require_bound_rates:
+        unbound = program.analytical_target.unbound_rate_names
+        if unbound:
+            raise ValueError(
+                "analytical ranking requires bound numeric hardware rates; "
+                f"unbound: {', '.join(unbound)}. Pass throughput rates to the "
+                "hardware target (e.g. CuTileTarget.detect("
+                "contraction_flops_per_second=..., ...)) or pass an explicit candidate=."
+            )
 
     def realize(problem, candidate):
         del problem

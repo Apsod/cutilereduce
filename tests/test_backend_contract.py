@@ -234,3 +234,55 @@ def test_forward_only_compilation_does_not_advertise_traced_backward():
     compiled = CompiledCpuFold(None, prepared.program, implementation.metadata.forward_scheduled, {}, 0)
     assert prepared.program.embed_output_vjp is not None
     assert not compiled.supports_backward
+
+
+def test_symbolic_gpu_rates_fail_fast_on_ranking_but_allow_symbolic_analyze_and_explicit_candidate():
+    import pytest
+    from cutilereduce import CuTileBackend, CuTileTarget, analyze, compile, tune
+    from cutilereduce.planning.stages import estimated_time
+
+    op = operator()
+    hw = CuTileTarget("offline_gpu", 16)
+    backend = CuTileBackend()
+    sizes = {"b": 4, "r": 8}
+
+    # Symbolic analyze stays supported.
+    report = analyze(
+        op,
+        sizes,
+        backend=backend,
+        hardware=hw,
+        stagewise=True,
+        parameter_domains={"tile.b": (4,), "tile.r": (8,)},
+    )
+    assert len(report.sweep.estimates) >= 1
+
+    # Stage ranking with unbound rates raises an actionable ValueError (not TypeError).
+    est = next(e for e in report.sweep.estimates if e.accepted)
+    stage = backend.stage_plan(report.program, est.candidate).stages[0]
+    with pytest.raises(ValueError, match="bound numeric hardware rates"):
+        estimated_time(est.cost, stage)
+
+    # compile() and tune() fail immediately before enumerating candidates.
+    with pytest.raises(ValueError, match="bound numeric hardware rates"):
+        compile(op, sizes, backend=backend, hardware=hw)
+    with pytest.raises(ValueError, match="bound numeric hardware rates"):
+        tune(
+            op,
+            sizes,
+            (torch.zeros(4, 8),),
+            backend=backend,
+            hardware=hw,
+            reference=lambda x: x.sum(-1),
+        )
+
+    # Explicit candidate remains allowed without bound rates (analyze phase succeeds).
+    explicit = ScheduleCandidate("online", (("tile.b", 4), ("tile.r", 8)))
+    explicit_report = analyze(
+        op,
+        sizes,
+        backend=backend,
+        hardware=hw,
+        candidates=[explicit],
+    )
+    assert explicit_report.sweep.estimates[0].accepted

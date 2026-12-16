@@ -27,6 +27,14 @@ from .base import (
     record,
     value_leaves,
 )
+from .complex_product import (
+    LogPolarAccumulatorMonoid,
+    LogPolarComplexProduct,
+    LogPolarExecutionMonoid,
+    LogPolarExecutionState,
+    LogPolarMonoid,
+    LogPolarValue,
+)
 from .lse import LSEExecutionMonoid, LSEExecutionState, LogAddExpMonoid, LogSumExp
 from .lws import (
     LWSAccumulator,
@@ -64,6 +72,12 @@ __all__ = [
     "LWSExecutionState",
     "LWSFactor",
     "LogAddExpMonoid",
+    "LogPolarAccumulatorMonoid",
+    "LogPolarComplexProduct",
+    "LogPolarExecutionMonoid",
+    "LogPolarExecutionState",
+    "LogPolarMonoid",
+    "LogPolarValue",
     "LogScaleAffine",
     "LogSumExp",
     "LogWeightedMonoid",

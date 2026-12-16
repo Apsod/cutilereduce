@@ -64,6 +64,7 @@ def _execute_region(
         "bfloat16": torch.bfloat16,
         "bool": torch.bool,
         "int32": torch.int32,
+        "uint32": torch.uint32,
         "int64": torch.int64,
     }
 
@@ -130,12 +131,22 @@ def _execute_region(
         elif node.op in {"add", "subtract", "multiply", "divide"}:
             left = _align(inputs[0], input_nodes[0].axes, node.axes)
             right = _align(inputs[1], input_nodes[1].axes, node.axes)
-            value = {
-                "add": torch.add,
-                "subtract": torch.subtract,
-                "multiply": torch.multiply,
-                "divide": torch.divide,
-            }[node.op](left, right)
+            if node.dtype == "uint32":
+                op_fn = {
+                    "add": torch.add,
+                    "subtract": torch.subtract,
+                    "multiply": torch.multiply,
+                }[node.op]
+                value = (
+                    op_fn(left.to(torch.int64), right.to(torch.int64)) & 0xFFFFFFFF
+                ).to(torch.uint32)
+            else:
+                value = {
+                    "add": torch.add,
+                    "subtract": torch.subtract,
+                    "multiply": torch.multiply,
+                    "divide": torch.divide,
+                }[node.op](left, right)
         elif node.op in {
             "neg",
             "exp",
@@ -147,37 +158,55 @@ def _execute_region(
             "abs",
             "sin",
             "cos",
+            "floor",
             "tanh",
             "sigmoid",
             "log1p",
             "expm1",
             "logical_not",
         }:
-            value = getattr(torch, node.op)(
-                _align(inputs[0], input_nodes[0].axes, node.axes)
-            )
+            aligned_unary = _align(inputs[0], input_nodes[0].axes, node.axes)
+            if node.op == "neg" and node.dtype == "uint32":
+                value = ((-aligned_unary.to(torch.int64)) & 0xFFFFFFFF).to(torch.uint32)
+            else:
+                value = getattr(torch, node.op)(aligned_unary)
         elif node.op in {
             "minimum",
             "maximum",
+            "atan2",
             "logical_and",
             "logical_or",
             "floor_divide",
             "remainder",
         }:
-            value = getattr(torch, node.op)(
-                *[
-                    _align(item, source.axes, node.axes)
-                    for item, source in zip(inputs, input_nodes, strict=True)
-                ]
-            )
+            aligned_binary = [
+                _align(item, source.axes, node.axes)
+                for item, source in zip(inputs, input_nodes, strict=True)
+            ]
+            if node.dtype == "uint32":
+                value = getattr(torch, node.op)(
+                    aligned_binary[0].to(torch.int64),
+                    aligned_binary[1].to(torch.int64),
+                )
+                value = (value & 0xFFFFFFFF).to(torch.uint32)
+            else:
+                value = getattr(torch, node.op)(*aligned_binary)
         elif node.op == "stop_gradient":
             value = _align(inputs[0], input_nodes[0].axes, node.axes).detach()
         elif node.op == "clamp":
-            value = torch.clamp(
-                _align(inputs[0], input_nodes[0].axes, node.axes),
-                min=attrs["min"],
-                max=attrs["max"],
-            )
+            aligned_clamp = _align(inputs[0], input_nodes[0].axes, node.axes)
+            if node.dtype == "uint32":
+                value = torch.clamp(
+                    aligned_clamp.to(torch.int64),
+                    min=attrs["min"],
+                    max=attrs["max"],
+                ).to(torch.uint32)
+            else:
+                value = torch.clamp(
+                    aligned_clamp,
+                    min=attrs["min"],
+                    max=attrs["max"],
+                )
         elif node.op == "powi":
             from cutilereduce.ir.ops import multiplication_chain
 
@@ -190,17 +219,36 @@ def _execute_region(
             if exponent < 0:
                 value = torch.reciprocal(value)
         elif node.op == "cast":
-            value = inputs[0].to(dtypes[node.dtype])
+            if node.dtype == "uint32":
+                src = inputs[0]
+                if src.is_floating_point():
+                    value = (torch.trunc(src).to(torch.int64) & 0xFFFFFFFF).to(
+                        torch.uint32
+                    )
+                else:
+                    value = (src.to(torch.int64) & 0xFFFFFFFF).to(torch.uint32)
+            else:
+                value = inputs[0].to(dtypes[node.dtype])
         elif node.op in {"where", "mask_identity"}:
             aligned = [
                 _align(item, source.axes, node.axes)
                 for item, source in zip(inputs, input_nodes, strict=True)
             ]
-            value = torch.where(*aligned)
+            if node.dtype == "uint32":
+                value = torch.where(
+                    aligned[0],
+                    aligned[1].to(torch.int64),
+                    aligned[2].to(torch.int64),
+                ).to(torch.uint32)
+            else:
+                value = torch.where(*aligned)
         elif node.op.startswith("compare_"):
             target = node.axes
             left = _align(inputs[0], input_nodes[0].axes, target)
             right = _align(inputs[1], input_nodes[1].axes, target)
+            if input_nodes[0].dtype == "uint32":
+                left = left.to(torch.int64)
+                right = right.to(torch.int64)
             value = {
                 "compare_eq": torch.eq,
                 "compare_equal": torch.eq,
@@ -217,17 +265,30 @@ def _execute_region(
             }[node.op](left, right)
         elif node.op == "scan_sum":
             dimension = input_nodes[0].axes.index(attrs["over"])
-            source = inputs[0].flip((dimension,)) if attrs.get("reverse", False) else inputs[0]
+            raw_source = (
+                inputs[0].to(torch.int64) if node.dtype == "uint32" else inputs[0]
+            )
+            source = raw_source.flip((dimension,)) if attrs.get("reverse", False) else raw_source
             value = source.cumsum(dimension)
             if attrs.get("exclusive", False):
                 value = value - source
             if attrs.get("reverse", False):
                 value = value.flip((dimension,))
+            if node.dtype == "uint32":
+                value = (value & 0xFFFFFFFF).to(torch.uint32)
         elif node.op.startswith("reduce_"):
             dims = tuple(input_nodes[0].axes.index(axis) for axis in attrs["over"])
-            value = (
-                inputs[0].sum(dims) if node.op == "reduce_sum" else inputs[0].amax(dims)
-            )
+            if node.dtype == "uint32":
+                src64 = inputs[0].to(torch.int64)
+                value = (
+                    (src64.sum(dims) & 0xFFFFFFFF).to(torch.uint32)
+                    if node.op == "reduce_sum"
+                    else src64.amax(dims).to(torch.uint32)
+                )
+            else:
+                value = (
+                    inputs[0].sum(dims) if node.op == "reduce_sum" else inputs[0].amax(dims)
+                )
         elif node.op in {"contract", "contract_accumulate"}:
             precision = attrs.get("precision")
             if precision is not None and precision.operand_dtype is not None:
@@ -397,6 +458,7 @@ def _execute_primitive_stages(
         "bfloat16": torch.bfloat16,
         "bool": torch.bool,
         "int32": torch.int32,
+        "uint32": torch.uint32,
         "int64": torch.int64,
     }
     sizes = dict(plan.sizes)

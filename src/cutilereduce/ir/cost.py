@@ -12,7 +12,7 @@ from .ops import ELEMENTWISE_OPS, multiplication_chain
 
 DTYPE_BYTES = {
     "bool": 1, "int8": 1, "int16": 2, "float16": 2, "bfloat16": 2,
-    "int32": 4, "float32": 4, "int64": 8, "float64": 8,
+    "int32": 4, "uint32": 4, "float32": 4, "int64": 8, "float64": 8,
 }
 
 
@@ -127,7 +127,7 @@ def analyze_region(region: TensorRegion | TensorProgram, extents=None) -> Region
     free_ops = {"argument", "input", "constant", "full", "zero", "axis_index",
                 "domain_valid", "stop_gradient", "materialize"}
     transcendental_ops = {"exp", "exp2", "log", "log2", "log1p", "expm1",
-                          "sin", "cos", "tanh", "sigmoid", "sqrt", "rsqrt"}
+                          "sin", "cos", "atan2", "tanh", "sigmoid", "sqrt", "rsqrt"}
     for node in nodes:
         if node.id not in reachable:
             continue

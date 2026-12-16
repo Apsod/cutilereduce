@@ -23,6 +23,7 @@ from cutilereduce.ir.passes import program_to_region
 _CT_DTYPE = {
     "bool": "ct.bool_",
     "int32": "ct.int32",
+    "uint32": "ct.uint32",
     "int64": "ct.int64",
     "float16": "ct.float16",
     "bfloat16": "ct.bfloat16",
@@ -356,6 +357,8 @@ def _emit_node_expr(
     input_nodes = [region.nodes[value] for value in node.inputs]
     match node.op:
         case "constant":
+            if node.dtype == "uint32":
+                return f"ct.full((), {_literal(_attribute(node, 'value'))}, ct.uint32)"
             return _literal(_attribute(node, "value"))
         case "zero" | "full":
             fill = 0 if node.op == "zero" else _attribute(node, "value")
@@ -384,6 +387,7 @@ def _emit_node_expr(
             | "abs"
             | "sin"
             | "cos"
+            | "floor"
             | "tanh"
             | "stop_gradient"
             | "logical_not"
@@ -393,6 +397,8 @@ def _emit_node_expr(
             if node.op == "stop_gradient":
                 return operand
             if node.op == "neg":
+                if node.dtype == "uint32":
+                    return f"(ct.full({_tuple(_shape(node.axes, sizes, tiles))}, 0, ct.uint32) - ({operand}))"
                 return f"-({operand})"
             if node.op == "logical_not":
                 return f"~({operand})"
@@ -412,6 +418,7 @@ def _emit_node_expr(
         case (
             "minimum"
             | "maximum"
+            | "atan2"
             | "logical_and"
             | "logical_or"
             | "floor_divide"
@@ -423,6 +430,8 @@ def _emit_node_expr(
             ]
             if node.op in {"minimum", "maximum"}:
                 return f"ct.{node.op}({left}, {right}, propagate_nan=True)"
+            if node.op == "atan2":
+                return f"ct.atan2({left}, {right})"
             if node.op in {"logical_and", "logical_or"}:
                 return f"({left}) {'&' if node.op == 'logical_and' else '|'} ({right})"
             quotient = f"integer_q_{node.id}"

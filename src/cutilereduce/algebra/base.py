@@ -22,7 +22,7 @@ class TensorField:
     def zeros(self) -> TensorValue:
         fill: int | float | bool = (
             0
-            if self.dtype.startswith("int")
+            if self.dtype.startswith(("int", "uint"))
             else (False if self.dtype == "bool" else 0.0)
         )
         return current_builder().full(self.inner_axes, fill, self.dtype)

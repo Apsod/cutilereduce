@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from functools import partial
 import math
 
-from .stages import StagedPlan, best_compatible, estimated_time
+from .stages import StagedPlan, best_compatible, collect_stage_estimates
 from .analysis import ScheduleCandidate
 from .tuning import TuningResult, TuningMeasurement
 from .validation import validate_callable
@@ -64,20 +64,9 @@ def tune_stages(
     if candidate_count <= 0 or per_family < 0 or warmup < 0 or iterations <= 0:
         raise ValueError("invalid stage tuning limits")
     backend = report.backend
-    unique, plan_shapes = {}, {}
-    estimates = {}
-    for estimate in report.sweep.estimates:
-        if not estimate.accepted:
-            continue
-        plan = backend.stage_plan(report.program, estimate.candidate).check()
-        shape = tuple((s.slot, s.direction) for s in plan.stages)
-        plan_shapes.setdefault(shape, plan)
-        for stage in plan.stages:
-            score = estimated_time(estimate.cost, stage)
-            if not math.isfinite(score) or score < 0:
-                raise ValueError("stage ranking requires finite bound estimates")
-            if stage.key not in unique or score < estimates[stage.key]:
-                unique[stage.key], estimates[stage.key] = stage, score
+    unique, plan_shapes, estimates = collect_stage_estimates(
+        backend, report.program, report.sweep
+    )
     if not unique:
         raise RuntimeError("no analytically legal executable stages")
     # Keep a shortlist for every interface class, not just a global whole-plan

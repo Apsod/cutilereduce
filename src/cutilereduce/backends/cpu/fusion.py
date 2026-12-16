@@ -63,6 +63,8 @@ def _leaf_ctype(dtype: str, scalar: str) -> str:
         return "bool"
     if dtype == "int32":
         return "int32_t"
+    if dtype == "uint32":
+        return "uint32_t"
     if dtype == "int64":
         return "int64_t"
     return scalar

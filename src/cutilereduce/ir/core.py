@@ -616,6 +616,14 @@ class TensorBuilder:
     def cos(self, value: TensorValue) -> TensorValue:
         return self.elementwise("cos", value)
 
+    def atan2(
+        self, y: TensorValue, x: TensorValue | int | float
+    ) -> TensorValue:
+        return self.elementwise("atan2", y, x)
+
+    def floor(self, value: TensorValue) -> TensorValue:
+        return self.elementwise("floor", value)
+
     def tanh(self, value: TensorValue) -> TensorValue:
         return self.elementwise("tanh", value)
 
@@ -665,7 +673,7 @@ class TensorBuilder:
             if bound is not None:
                 if type(bound) not in {int, float} or math.isnan(bound):
                     raise ValueError("clamp bounds must be non-NaN numeric constants")
-                if value.dtype.startswith("int") and type(bound) is not int:
+                if value.dtype in INTEGER_DTYPES and type(bound) is not int:
                     raise ValueError("integer clamp requires integer bounds")
         if min is not None and max is not None and min > max:
             raise ValueError("clamp minimum must not exceed maximum")

@@ -139,6 +139,10 @@ def vjp(
                 add_input(0, cotangent * ctx.cos(inputs[0]))
             case "cos":
                 add_input(0, -cotangent * ctx.sin(inputs[0]))
+            case "atan2":
+                denom = inputs[0] * inputs[0] + inputs[1] * inputs[1]
+                add_input(0, cotangent * inputs[1] / denom)
+                add_input(1, -(cotangent * inputs[0]) / denom)
             case "tanh":
                 add_input(0, cotangent * (1.0 - ctx.powi(TensorValue(ctx, node_id), 2)))
             case "sigmoid":

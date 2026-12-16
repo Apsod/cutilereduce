@@ -42,7 +42,8 @@ cutilereduce/
       schedule.py     CuTile schedule specialization into PrimitivePlan / TiledStage
       stages.py       CuTile StagedPlan builders and single/multi-kernel stage runners
       regions.py      Tensor-region → CuTile function emission (with inner K-tiling)
-      codegen.py      Scheduled stages → CuTile kernels (including chunked-frontier)
+      codegen.py      CuTile kernel emission facade (_codegen_common, _codegen_forward,
+                      _codegen_backward, _codegen_frontier)
       runtime.py      Multi-stage launch, cached chunk scratch, and autograd runtime
       execution.py    cuda.tile.tune and L2-flushed adaptive CUDA-event timing adapter
       tuning.py       tune_cutile and compile_cutile_candidate entry points

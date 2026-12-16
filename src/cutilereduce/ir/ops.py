@@ -5,7 +5,9 @@ from typing import Literal
 
 
 FLOAT_DTYPES = frozenset({"float16", "bfloat16", "float32", "float64"})
-INTEGER_DTYPES = frozenset({"int32", "int64"})
+SIGNED_INTEGER_DTYPES = frozenset({"int32", "int64"})
+UNSIGNED_INTEGER_DTYPES = frozenset({"uint32"})
+INTEGER_DTYPES = SIGNED_INTEGER_DTYPES | UNSIGNED_INTEGER_DTYPES
 NUMERIC_DTYPES = FLOAT_DTYPES | INTEGER_DTYPES
 
 
@@ -22,6 +24,8 @@ ELEMENTWISE_OPS = {
         for name in ("add", "subtract", "multiply", "minimum", "maximum")
     },
     "divide": ElementwiseOp(2, "float"),
+    "atan2": ElementwiseOp(2, "float"),
+    "floor": ElementwiseOp(1, "float", "none"),
     **{name: ElementwiseOp(1, "numeric") for name in ("neg", "abs", "clamp")},
     **{
         name: ElementwiseOp(1, "float")

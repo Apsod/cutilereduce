@@ -48,7 +48,17 @@ class TensorSpec:
     def differentiable(self) -> bool:
         if self.requires_grad is not None:
             return self.requires_grad
-        return self.dtype not in {"bool", "int8", "int16", "int32", "int64"}
+        return self.dtype not in {
+            "bool",
+            "int8",
+            "int16",
+            "int32",
+            "int64",
+            "uint8",
+            "uint16",
+            "uint32",
+            "uint64",
+        }
 
 
 @dataclass(frozen=True)

@@ -111,6 +111,7 @@ class CompiledCpuFold:
             "float16": torch.float16,
             "bool": torch.bool,
             "int32": torch.int32,
+            "uint32": torch.uint32,
             "int64": torch.int64,
         }
         specs = tuple(self.problem.spec.inputs.items())

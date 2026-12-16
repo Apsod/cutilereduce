@@ -25,6 +25,7 @@ _CPP_DTYPE = {
     "float16": "at::kHalf",
     "bool": "at::kBool",
     "int32": "at::kInt",
+    "uint32": "at::kUInt32",
     "int64": "at::kLong",
 }
 
@@ -419,6 +420,7 @@ def _emit_region(
                 | "abs"
                 | "sin"
                 | "cos"
+                | "floor"
                 | "tanh"
                 | "sigmoid"
                 | "log1p"
@@ -430,6 +432,7 @@ def _emit_region(
             case (
                 "minimum"
                 | "maximum"
+                | "atan2"
                 | "logical_and"
                 | "logical_or"
                 | "floor_divide"

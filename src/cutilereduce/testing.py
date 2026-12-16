@@ -88,6 +88,9 @@ def _sample_structure(
         "float64": torch.float64,
         "float16": torch.float16,
         "bfloat16": torch.bfloat16,
+        "int32": torch.int32,
+        "int64": torch.int64,
+        "uint32": torch.uint32,
     }
     positive_fields = positive_fields or set()
     tensors: dict[str, Any] = {}
@@ -95,11 +98,20 @@ def _sample_structure(
         leaf_name = ".".join(path)
         arg_name = f"{prefix}.{leaf_name}"
         shape = tuple(sizes[a] for a in (*outer_axes, *field.inner_axes))
-        t = torch.randn(
-            shape, generator=generator, dtype=dtypes[field.dtype]
-        ) * 0.5
-        if path[-1] in positive_fields:
-            t = t.exp() + 0.1
+        if field.dtype == "uint32":
+            t = torch.randint(
+                0, 1 << 32, shape, generator=generator, dtype=torch.int64
+            ).to(torch.uint32)
+        elif field.dtype in {"int32", "int64"}:
+            t = torch.randint(
+                -100, 100, shape, generator=generator, dtype=dtypes[field.dtype]
+            )
+        else:
+            t = torch.randn(
+                shape, generator=generator, dtype=dtypes[field.dtype]
+            ) * 0.5
+            if path[-1] in positive_fields:
+                t = t.exp() + 0.1
         tensors[arg_name] = t
     return tensors
 
@@ -285,9 +297,16 @@ def _check_monoid_laws(
             cond = row_valid.reshape(
                 (b_ext,) + (1,) * (ref_masked[leaf].ndim - 1)
             )
-            ref_masked[leaf] = torch.where(
-                cond, step_masked[f"combined.{leaf}"], ref_masked[leaf]
-            )
+            if ref_masked[leaf].dtype == torch.uint32:
+                ref_masked[leaf] = torch.where(
+                    cond,
+                    step_masked[f"combined.{leaf}"].to(torch.int64),
+                    ref_masked[leaf].to(torch.int64),
+                ).to(torch.uint32)
+            else:
+                ref_masked[leaf] = torch.where(
+                    cond, step_masked[f"combined.{leaf}"], ref_masked[leaf]
+                )
 
     ref_accum = _execute_region(
         step_region,
@@ -456,7 +475,38 @@ def verify_algebra(
     cotangents = {
         name: torch.randn_like(tensor) for name, tensor in outputs.items()
     }
-    loss = sum((outputs[name] * cotangents[name]).sum() for name in outputs)
+    has_discrete_exec = any(
+        field.dtype not in {"float16", "bfloat16", "float32", "float64"}
+        for _, field in _structure_fields(algebra.execution.structure)
+    )
+    if has_discrete_exec:
+        # Execution carrier has discrete fields (e.g. uint32 modular angle) that
+        # are not PyTorch-differentiable; differentiate the semantic fold directly
+        # and also verify forward parity between semantic and execution folds.
+        sem_ctx = TensorRegionBuilder(all_axes)
+        with trace_scope(sem_ctx):
+            sem_factors = _expect_from_structure(
+                sem_ctx, algebra.semantic.structure, ("b", "r"), "in"
+            )
+            sem_folded = lower_fold(
+                sem_ctx, algebra.semantic, sem_factors, fold_axes=("r",)
+            )
+            for path, leaf in value_leaves(sem_folded):
+                sem_ctx.yield_value(".".join(path), leaf)
+        sem_args = {
+            f"in.{'.'.join(path)}": primal_inputs["_".join(path)]
+            for path, _ in semantic_fields
+        }
+        sem_outputs = _execute_region(
+            sem_ctx.finish_region(), sem_args, axis_sizes=resolved_sizes
+        )
+        for name in outputs:
+            torch.testing.assert_close(
+                outputs[name], sem_outputs[name], rtol=rtol, atol=atol
+            )
+        loss = sum((sem_outputs[name] * cotangents[name]).sum() for name in outputs)
+    else:
+        loss = sum((outputs[name] * cotangents[name]).sum() for name in outputs)
     expected_grads = torch.autograd.grad(
         loss, tuple(primal_inputs.values()), create_graph=False
     )

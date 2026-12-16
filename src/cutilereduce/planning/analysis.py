@@ -92,6 +92,20 @@ class BackendModel:
     def forward_families(self):
         return self.supported_forward_families
 
+    @property
+    def unbound_rate_names(self) -> tuple[str, ...]:
+        return tuple(
+            name
+            for name in (
+                "contraction_flops_per_second",
+                "scalar_ops_per_second",
+                "transcendental_ops_per_second",
+                "bytes_per_second",
+                "launch_seconds",
+            )
+            if isinstance(getattr(self, name), sym.Expr)
+        )
+
 
 @dataclass(frozen=True)
 class RegionInvocation:

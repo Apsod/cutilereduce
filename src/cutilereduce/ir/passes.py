@@ -445,7 +445,11 @@ def simplify_constants(program: TensorProgram) -> TensorProgram:
                     alias = left
                 elif right_value == 0 and nodes[left].axes == old.axes:
                     alias = left
-                elif nodes[left].op == "zero" and nodes[right].axes == old.axes:
+                elif (
+                    nodes[left].op == "zero"
+                    and nodes[right].axes == old.axes
+                    and old.dtype != "uint32"
+                ):
                     new_id = len(nodes)
                     remap[old.id] = new_id
                     nodes.append(

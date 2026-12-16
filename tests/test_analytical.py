@@ -234,22 +234,26 @@ def test_cpu_empirical_adapter_roundtrip(tmp_path):
 def test_default_training_search_is_full_independent_stage_product():
     p = PlanningProblem(add_operator().lower(), target(tile_choices=(1, 2)), {"b": 2, "r": 2})
     candidates = tuple(p.candidates(backward=True, max_candidates=10000))
+
+    def resolved(params, prefix, axis):
+        return params.get(f"{prefix}.{axis}", params[f"tile.{axis}"])
+
     pairs = set()
     for c in candidates:
         params = dict(c.parameters)
-        pairs.add(tuple(params[f"{prefix}.{axis}"]
+        pairs.add(tuple(resolved(params, prefix, axis)
                         for prefix in ("tile", "backward_tile") for axis in ("b", "r")))
     from itertools import product
     assert pairs == set(product((1, 2), repeat=4))
     # The first diagonal covers all stage shapes before off-diagonal pairs.
     first = tuple(p.candidates(backward=True, max_candidates=len(candidates) // 4))
     for prefix in ("tile", "backward_tile"):
-        assert {tuple(dict(c.parameters)[f"{prefix}.{a}"] for a in ("b", "r"))
+        assert {tuple(resolved(dict(c.parameters), prefix, a) for a in ("b", "r"))
                 for c in first} == set(product((1, 2), repeat=2))
     overridden = tuple(p.candidates(backward=True, max_candidates=10000,
                                    parameter_domains={"backward_tile.r": (1,)}))
-    assert {dict(c.parameters)["backward_tile.r"] for c in overridden} == {1}
-    assert {dict(c.parameters)["backward_tile.b"] for c in overridden} == {1, 2}
+    assert {resolved(dict(c.parameters), "backward_tile", "r") for c in overridden} == {1}
+    assert {resolved(dict(c.parameters), "backward_tile", "b") for c in overridden} == {1, 2}
     assert all(not any(k.startswith("backward_tile.") for k, _ in c.parameters)
                for c in p.candidates(backward=False))
 

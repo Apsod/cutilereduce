@@ -33,6 +33,7 @@ def compile(
         candidates=[candidate] if candidate is not None else None,
         stagewise=candidate is None,
         precision=precision,
+        require_bound_rates=candidate is None,
     )
     return compile_report(report, candidate=candidate)
 
@@ -69,6 +70,7 @@ def tune(
         candidates=candidates,
         stagewise=True,
         precision=precision,
+        require_bound_rates=True,
     )
     return tune_report(
         report,
