@@ -103,6 +103,10 @@ def cast(value: TensorValue, dtype: str) -> TensorValue:
     return _resolve_builder(value).cast(value, dtype)
 
 
+def rename_axis(value: TensorValue, old_axis: str, new_axis: str) -> TensorValue:
+    return _resolve_builder(value).rename_axis(value, old_axis, new_axis)
+
+
 def clamp(
     value: TensorValue,
     *,
@@ -218,6 +222,7 @@ __all__ = [
     "not_equal",
     "reduce_max",
     "reduce_sum",
+    "rename_axis",
     "rsqrt",
     "scan_sum",
     "sigmoid",

@@ -17,7 +17,14 @@ from cutilereduce.ir.passes import (
 )
 from cutilereduce.planning.ssa import TiledStage
 
-from .regions import _CT_DTYPE, _identifier, _literal, _shape, _tuple
+from .regions import (
+    _CT_DTYPE,
+    _identifier,
+    _literal,
+    _shape,
+    _tuple,
+    _unique_axis_index_specs,
+)
 
 _CT_GUARD_OPS = {"lt": "<", "le": "<=", "gt": ">", "ge": ">=", "eq": "==", "ne": "!="}
 
@@ -29,18 +36,15 @@ def _axis_index_arguments(
     sizes: dict[str, int],
 ) -> tuple[str, ...]:
     result = []
-    for node in region.nodes:
-        if node.op != "axis_index":
-            continue
-        axis = node.attribute("axis")
+    for axis, dtype, _ in _unique_axis_index_specs(region.nodes):
         partition = partitions.get(axis)
         if partition is None:
-            result.append(f"ct.arange({sizes[axis]}, dtype={_CT_DTYPE[node.dtype]})")
+            result.append(f"ct.arange({sizes[axis]}, dtype={_CT_DTYPE[dtype]})")
         else:
             coordinate = tile_coordinates.get(axis, "0")
             result.append(
                 f"({coordinate} * {partition.tile} + "
-                f"ct.arange({partition.tile}, dtype={_CT_DTYPE[node.dtype]}))"
+                f"ct.arange({partition.tile}, dtype={_CT_DTYPE[dtype]}))"
             )
     return tuple(result)
 

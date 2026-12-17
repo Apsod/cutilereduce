@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import itertools
 import math
+from numbers import Real
 from typing import Any
 
 from cutilereduce.compiler.scan import ScanOperator, ScanProgram
@@ -237,6 +238,14 @@ def build_scan_primitive_plan(
     )
 
 
+def _numeric_bytes(value: Any) -> float | None:
+    if isinstance(value, Real):
+        return float(value)
+    if isinstance(value, sym.Expr) and not value.free_symbols:
+        return float(value)
+    return None
+
+
 def evaluate_scan_candidate(
     program: ScanProgram,
     target: BackendModel,
@@ -297,10 +306,11 @@ def evaluate_scan_candidate(
             reads = carrier_full * chunk_count
             writes = carrier_full * chunk_count
             resident = comb.live_bytes_upper_bound + 2 * carrier_tile
-            if isinstance(local_limit, (int, float)) and isinstance(resident, (int, float)):
-                if resident > local_limit:
+            res_val = _numeric_bytes(resident)
+            if isinstance(local_limit, (int, float)) and res_val is not None:
+                if res_val > local_limit:
                     rejections.append(
-                        f"{stage.name} resident bytes {resident} exceed local memory {local_limit}"
+                        f"{stage.name} resident bytes {res_val:.0f} exceed local memory {local_limit}"
                     )
             est = estimate_execution_stage(
                 target,
@@ -330,10 +340,11 @@ def evaluate_scan_candidate(
                 # Masked-where intra-tile scan materializes broadcast temporaries
                 # alongside the scanned prefix/suffix tiles inside the loop.
                 resident = 2 * resident
-            if isinstance(local_limit, (int, float)) and isinstance(resident, (int, float)):
-                if resident > local_limit:
+            res_val = _numeric_bytes(resident)
+            if isinstance(local_limit, (int, float)) and res_val is not None:
+                if res_val > local_limit:
                     rejections.append(
-                        f"{stage.name} resident bytes {resident} exceed local memory {local_limit}"
+                        f"{stage.name} resident bytes {res_val:.0f} exceed local memory {local_limit}"
                     )
             est = estimate_execution_stage(
                 target,

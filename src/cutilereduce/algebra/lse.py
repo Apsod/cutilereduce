@@ -9,12 +9,13 @@ from .base import (
     FinalizeContext,
     FoldAlgebra,
     Monoid,
+    ScanResult,
     StructuredValue,
     TensorField,
     TensorStructure,
     record,
 )
-from .lws import LogWeightedMonoid
+from .lws import LogScaledSumMonoid, _rename_or_broadcast, _triangular_log_weights
 from ..ir import (
     TensorValue,
     constant,
@@ -97,6 +98,46 @@ class LogAddExpMonoid(Monoid[ScalarRecord]):
                 constant(float("-inf"), self.dtype),
             )
         )
+
+    def lower_scan(
+        self,
+        values: ScalarRecord,
+        *,
+        scan_axis: str,
+        initial: ScalarRecord,
+        reverse: bool = False,
+    ) -> ScanResult[ScalarRecord]:
+        self.validate(values, label="logaddexp scan values")
+        self.validate(initial, label="logaddexp scan initial")
+        src_axis, m_excl, nonempty, weights = _triangular_log_weights(
+            values.value,
+            scan_axis,
+            reverse=reverse,
+            base2=False,
+            dtype=self.dtype,
+        )
+        normalizer = reduce_sum(weights, (src_axis,))
+        safe_normalizer = where(nonempty, normalizer, constant(1.0, self.dtype))
+        tile_prefixes = ScalarRecord(
+            value=where(
+                nonempty,
+                m_excl + log(safe_normalizer),
+                constant(float("-inf"), self.dtype),
+            )
+        )
+        prefixes = (
+            self.combine(tile_prefixes, initial)
+            if reverse
+            else self.combine(initial, tile_prefixes)
+        )
+        folded = self.lower_fold(values, fold_axes=(scan_axis,))
+        assert folded is not None
+        final = (
+            self.combine(folded, initial)
+            if reverse
+            else self.combine(initial, folded)
+        )
+        return ScanResult(prefixes=prefixes, final=final)
 
 
 class LSEExecutionMonoid(Monoid[LSEExecutionState]):
@@ -221,6 +262,41 @@ class LSEExecutionMonoid(Monoid[LSEExecutionState]):
         )
         return LSEExecutionState(maximum=maximum, normalizer=normalizer)
 
+    def lower_scan(
+        self,
+        values: LSEExecutionState,
+        *,
+        scan_axis: str,
+        initial: LSEExecutionState,
+        reverse: bool = False,
+    ) -> ScanResult[LSEExecutionState]:
+        self.validate(values, label="LSE execution scan values")
+        self.validate(initial, label="LSE execution scan initial")
+        src_axis, m_excl, _, weights = _triangular_log_weights(
+            values.maximum,
+            scan_axis,
+            reverse=reverse,
+            base2=True,
+            dtype=self.dtype,
+        )
+        norm_src = _rename_or_broadcast(values.normalizer, scan_axis, src_axis)
+        tile_prefixes = LSEExecutionState(
+            maximum=m_excl,
+            normalizer=reduce_sum(weights * norm_src, (src_axis,)),
+        )
+        prefixes = (
+            self.combine(tile_prefixes, initial)
+            if reverse
+            else self.combine(initial, tile_prefixes)
+        )
+        folded = self.lower_fold(values, fold_axes=(scan_axis,))
+        final = (
+            self.combine(folded, initial)
+            if reverse
+            else self.combine(initial, folded)
+        )
+        return ScanResult(prefixes=prefixes, final=final)
+
 
 class LogSumExp(FoldAlgebra[ScalarRecord, LSEExecutionState, StructuredValue]):
     finalize_context = FinalizeContext.NONE
@@ -229,7 +305,7 @@ class LogSumExp(FoldAlgebra[ScalarRecord, LSEExecutionState, StructuredValue]):
         scalar = TensorField(dtype=dtype)
         self.semantic = LogAddExpMonoid(dtype)
         self.execution = LSEExecutionMonoid(dtype)
-        self.accumulator = LogWeightedMonoid({"value": scalar}, dtype, base2=True)
+        self.accumulator = LogScaledSumMonoid({"value": scalar}, dtype, base2=True)
 
     def to_execution(self, semantic: ScalarRecord) -> LSEExecutionState:
         self.semantic.validate(semantic, label="LSE semantic factor")

@@ -58,6 +58,13 @@ def _execute_region(
     device = next(iter(devices), None)
     axis_origins = axis_origins or {}
     axis_sizes = axis_sizes or {}
+    alias_roots = dict(region.axis_aliases)
+
+    def _root_axis(axis: str) -> str:
+        while axis in alias_roots:
+            axis = alias_roots[axis]
+        return axis
+
     dtypes = {
         "float32": torch.float32,
         "float64": torch.float64,
@@ -72,11 +79,14 @@ def _execute_region(
     def axis_extent(axis: str) -> int:
         if axis in axis_sizes:
             return axis_sizes[axis]
+        root = _root_axis(axis)
+        if root != axis and root in axis_sizes:
+            return axis_sizes[root]
         extent = next(
             (
-                arguments[name].shape[region.nodes[node_id].axes.index(axis)]
+                arguments[name].shape[region.nodes[node_id].axes.index(root)]
                 for name, node_id in region.arguments
-                if axis in region.nodes[node_id].axes
+                if root in region.nodes[node_id].axes
             ),
             None,
         )
@@ -88,7 +98,7 @@ def _execute_region(
             domain = next(node for node in region.nodes if node.op == "domain_valid")
             if domain_valid.ndim != len(domain.axes):
                 raise ValueError("domain validity must match domain axes")
-            return domain_valid.shape[domain.axes.index(axis)]
+            return domain_valid.shape[domain.axes.index(root)]
         raise ValueError(f"cannot infer the extent of axis {axis!r}")
 
     for node in region.nodes:
@@ -219,6 +229,8 @@ def _execute_region(
             value = powers[-1] if exponent else torch.ones_like(base)
             if exponent < 0:
                 value = torch.reciprocal(value)
+        elif node.op == "rename_axis":
+            value = inputs[0]
         elif node.op == "cast":
             if node.dtype == "uint32":
                 src = inputs[0]
@@ -1622,5 +1634,408 @@ def execute_scan_program(
                 gradients[in_name][tuple(dst_sl)] = val[tuple(src_sl)]
             else:
                 gradients[in_name] = gradients[in_name] + val
+
+    return outputs, gradients
+
+
+def execute_scan_fold_program(
+    program: Any,
+    sizes: Mapping[str, int],
+    inputs: Mapping[str, Any],
+    cotangents: Mapping[str, Any] | None = None,
+    *,
+    fold_chunk_size: int | None = None,
+    scan_chunk_size: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Reference CPU executor for a fused ``ScanFoldProgram`` (single or multi-chunk)."""
+    import math
+    import torch
+
+    spec = program.spec
+    batch_axes = spec.batch_axes
+    fold_axis = spec.fold_axis
+    scan_axis = spec.scan_axis
+    n_extent = int(sizes[fold_axis])
+    r_extent = int(sizes[scan_axis])
+    tile_n = n_extent if fold_chunk_size is None else int(fold_chunk_size)
+    tile_r = r_extent if scan_chunk_size is None else int(scan_chunk_size)
+    if tile_n <= 0 or tile_r <= 0:
+        raise ValueError("chunk sizes must be positive")
+    c_n = math.ceil(n_extent / tile_n)
+    c_r = math.ceil(r_extent / tile_r)
+    size_map = dict(sizes)
+    dtypes = {
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+        "float64": torch.float64,
+        "int32": torch.int32,
+        "int64": torch.int64,
+        "uint32": torch.uint32,
+        "bool": torch.bool,
+    }
+
+    def _pad_axes(
+        tensor: Any,
+        axes: tuple[str, ...],
+        spans: Mapping[str, tuple[int, int]],
+    ) -> Any:
+        out = tensor
+        for ax, (start, length) in spans.items():
+            if ax not in axes:
+                continue
+            dim = axes.index(ax)
+            ext = int(size_map[ax])
+            end = min(ext, start + length)
+            valid_len = end - start
+            sl = [slice(None)] * out.ndim
+            sl[dim] = slice(start, end)
+            part = out[tuple(sl)]
+            if valid_len < length:
+                pad_shape = list(part.shape)
+                pad_shape[dim] = length - valid_len
+                part = torch.cat(
+                    [part, torch.zeros(pad_shape, dtype=part.dtype, device=part.device)],
+                    dim=dim,
+                )
+            out = part
+        return out
+
+    def _expand_id(
+        region: Any, result_prefix: str, outer_axes: tuple[str, ...], local_sizes: Mapping[str, int]
+    ) -> dict[str, Any]:
+        raw = _execute_region(region, {}, axis_sizes=dict(local_sizes))
+        out: dict[str, Any] = {}
+        for res_name, nid in region.results:
+            leaf = res_name.removeprefix(f"{result_prefix}.")
+            inner_axes = region.nodes[nid].axes
+            target_axes = (*outer_axes, *inner_axes)
+            target_shape = tuple(int(local_sizes[a]) for a in target_axes)
+            val = raw[res_name]
+            out[leaf] = val.reshape(
+                (1,) * (len(target_shape) - val.ndim) + tuple(val.shape)
+            ).expand(target_shape).clone()
+        return out
+
+    def _valid_bnr(n_start: int, n_len: int, r_start: int, r_len: int) -> Any:
+        vn = (torch.arange(n_start, n_start + n_len) < n_extent).reshape(
+            (1,) * len(batch_axes) + (n_len, 1)
+        )
+        vr = (torch.arange(r_start, r_start + r_len) < r_extent).reshape(
+            (1,) * len(batch_axes) + (1, r_len)
+        )
+        target = tuple(int(size_map[a]) for a in batch_axes) + (n_len, r_len)
+        return (vn & vr).expand(target).clone()
+
+    # 1. Forward: chunk-boundary scan checkpoints E_S[cn][cr] of shape (*batch, tile_n, *inner)
+    ckpt_es: list[list[dict[str, Any]]] = [
+        [{} for _ in range(c_r)] for _ in range(c_n)
+    ]
+    for cn in range(c_n):
+        n_start = cn * tile_n
+        comb_sizes = {**size_map, fold_axis: tile_n}
+        if c_r == 1:
+            ckpt_es[cn][0] = _expand_id(
+                program.scan_execution_identity,
+                "scan_execution",
+                spec.scan_batch_axes,
+                comb_sizes,
+            )
+            continue
+        partials_s: list[dict[str, Any]] = []
+        for cr in range(c_r):
+            r_start = cr * tile_r
+            step_sizes = {**size_map, fold_axis: tile_n, scan_axis: tile_r}
+            spans = {fold_axis: (n_start, tile_n), scan_axis: (r_start, tile_r)}
+            args = {
+                name: _pad_axes(inputs[name], spec.inputs[name].axes, spans)
+                for name in spec.inputs
+            }
+            res = _execute_region(
+                program.scan_map_fold,
+                args,
+                axis_sizes=step_sizes,
+                domain_valid=_valid_bnr(n_start, tile_n, r_start, tile_r),
+            )
+            part_map: dict[str, Any] = {}
+            for k, v in res.items():
+                leaf = k.removeprefix("execution.")
+                node_axes = program.scan_map_fold.nodes[dict(program.scan_map_fold.results)[k]].axes
+                if fold_axis not in node_axes:
+                    # Broadcast shared acting leaf across fold_axis
+                    target_axes = (*batch_axes, fold_axis, *(a for a in node_axes if a not in batch_axes))
+                    v = _align(v, node_axes, target_axes).expand(
+                        tuple(int(comb_sizes[a]) for a in target_axes)
+                    ).clone()
+                part_map[leaf] = v
+            partials_s.append(part_map)
+        running = _expand_id(
+            program.scan_execution_identity,
+            "scan_execution",
+            spec.scan_batch_axes,
+            comb_sizes,
+        )
+        for cr in range(c_r):
+            ckpt_es[cn][cr] = dict(running)
+            comb_args = {
+                **{f"left.{k}": v for k, v in running.items()},
+                **{f"right.{k}": v for k, v in partials_s[cr].items()},
+            }
+            comb_res = _execute_region(
+                program.scan_execution_combine, comb_args, axis_sizes=comb_sizes
+            )
+            running = {k.removeprefix("scan_execution."): v for k, v in comb_res.items()}
+
+    # 2. Forward: scan_fold_inner over (cn, cr) -> combine over cn -> project outputs + saved E_F
+    out_region = program.fold_project_output
+    out_axes_map = {
+        name: out_region.nodes[nid].axes for name, nid in out_region.results
+    }
+    outputs: dict[str, Any] = {
+        name: torch.empty(
+            tuple(int(size_map[a]) for a in out_region.nodes[nid].axes),
+            dtype=dtypes[out_region.nodes[nid].dtype],
+        )
+        for name, nid in out_region.results
+    }
+    fe_axes_map = {
+        name.removeprefix("fold_execution."): program.scan_fold_inner.nodes[nid].axes
+        for name, nid in program.scan_fold_inner.results
+    }
+    saved_ef: dict[str, Any] = {
+        name.removeprefix("fold_execution."): torch.empty(
+            tuple(int(size_map[a]) for a in program.scan_fold_inner.nodes[nid].axes),
+            dtype=dtypes[program.scan_fold_inner.nodes[nid].dtype],
+        )
+        for name, nid in program.scan_fold_inner.results
+    }
+
+    for cr in range(c_r):
+        r_start = cr * tile_r
+        r_end = min(r_extent, r_start + tile_r)
+        r_valid = r_end - r_start
+        r_sizes = {**size_map, scan_axis: tile_r}
+        if c_n == 1:
+            spans = {fold_axis: (0, tile_n), scan_axis: (r_start, tile_r)}
+            step_sizes = {**size_map, fold_axis: tile_n, scan_axis: tile_r}
+            args = {
+                **{
+                    name: _pad_axes(inputs[name], spec.inputs[name].axes, spans)
+                    for name in spec.inputs
+                },
+                **{f"scan_prefix.{k}": v for k, v in ckpt_es[0][cr].items()},
+            }
+            res = _execute_region(
+                program.scan_fold_inner_project,
+                args,
+                axis_sizes=step_sizes,
+                domain_valid=_valid_bnr(0, tile_n, r_start, tile_r),
+            )
+            for name in outputs:
+                val = res[name]
+                dim = out_axes_map[name].index(scan_axis)
+                dst_sl = [slice(None)] * val.ndim
+                dst_sl[dim] = slice(r_start, r_end)
+                src_sl = [slice(None)] * val.ndim
+                src_sl[dim] = slice(0, r_valid)
+                outputs[name][tuple(dst_sl)] = val[tuple(src_sl)]
+            for leaf in saved_ef:
+                val = res[f"fold_execution.{leaf}"]
+                dim = fe_axes_map[leaf].index(scan_axis)
+                dst_sl = [slice(None)] * val.ndim
+                dst_sl[dim] = slice(r_start, r_end)
+                src_sl = [slice(None)] * val.ndim
+                src_sl[dim] = slice(0, r_valid)
+                saved_ef[leaf][tuple(dst_sl)] = val[tuple(src_sl)]
+        else:
+            running_f = _expand_id(
+                program.fold_execution_identity,
+                "fold_execution",
+                spec.fold_batch_axes,
+                r_sizes,
+            )
+            for cn in range(c_n):
+                n_start = cn * tile_n
+                spans = {fold_axis: (n_start, tile_n), scan_axis: (r_start, tile_r)}
+                step_sizes = {**size_map, fold_axis: tile_n, scan_axis: tile_r}
+                args = {
+                    **{
+                        name: _pad_axes(inputs[name], spec.inputs[name].axes, spans)
+                        for name in spec.inputs
+                    },
+                    **{f"scan_prefix.{k}": v for k, v in ckpt_es[cn][cr].items()},
+                }
+                res_f = _execute_region(
+                    program.scan_fold_inner,
+                    args,
+                    axis_sizes=step_sizes,
+                    domain_valid=_valid_bnr(n_start, tile_n, r_start, tile_r),
+                )
+                comb_args = {
+                    **{f"left.{k}": v for k, v in running_f.items()},
+                    **{
+                        f"right.{k.removeprefix('fold_execution.')}": v
+                        for k, v in res_f.items()
+                    },
+                }
+                comb_f = _execute_region(
+                    program.fold_execution_combine, comb_args, axis_sizes=r_sizes
+                )
+                running_f = {
+                    k.removeprefix("fold_execution."): v for k, v in comb_f.items()
+                }
+            proj_res = _execute_region(
+                program.fold_project_output,
+                {f"fold_execution.{k}": v for k, v in running_f.items()},
+                axis_sizes=r_sizes,
+            )
+            for name in outputs:
+                val = proj_res[name]
+                dim = out_axes_map[name].index(scan_axis)
+                dst_sl = [slice(None)] * val.ndim
+                dst_sl[dim] = slice(r_start, r_end)
+                src_sl = [slice(None)] * val.ndim
+                src_sl[dim] = slice(0, r_valid)
+                outputs[name][tuple(dst_sl)] = val[tuple(src_sl)]
+            for leaf in saved_ef:
+                val = running_f[leaf]
+                dim = fe_axes_map[leaf].index(scan_axis)
+                dst_sl = [slice(None)] * val.ndim
+                dst_sl[dim] = slice(r_start, r_end)
+                src_sl = [slice(None)] * val.ndim
+                src_sl[dim] = slice(0, r_valid)
+                saved_ef[leaf][tuple(dst_sl)] = val[tuple(src_sl)]
+
+    if cotangents is None:
+        return outputs, {}
+
+    if program.finalize_scan_fold_vjp is None or program.embed_fold_vjp is None:
+        raise ValueError("ScanFoldProgram was lowered without backward regions")
+
+    # 3. Backward Stage B0: embed_fold_vjp on compact saved_E_F[B, R, ...] -> acc_F[B, R, ...]
+    b0_args = {
+        **{f"saved_fold_execution.{k}": v for k, v in saved_ef.items()},
+        **{f"grad_output.{name}": cotangents[name] for name in outputs},
+    }
+    b0_res = _execute_region(program.embed_fold_vjp, b0_args, axis_sizes=size_map)
+    acc_f = {k.removeprefix("fold_accumulator."): v for k, v in b0_res.items()}
+    acc_f_axes = {
+        name.removeprefix("fold_accumulator."): program.embed_fold_vjp.nodes[nid].axes
+        for name, nid in program.embed_fold_vjp.results
+    }
+
+    # 4. Backward Stages B1 & B2: reverse suffix scan over scan chunks in A_S
+    ckpt_as: list[list[dict[str, Any]]] = [
+        [{} for _ in range(c_r)] for _ in range(c_n)
+    ]
+    for cn in range(c_n):
+        n_start = cn * tile_n
+        comb_sizes = {**size_map, fold_axis: tile_n}
+        if c_r == 1:
+            ckpt_as[cn][0] = _expand_id(
+                program.scan_accumulator_identity,
+                "scan_accumulator",
+                spec.scan_batch_axes,
+                comb_sizes,
+            )
+            continue
+        partials_a: list[dict[str, Any]] = []
+        for cr in range(c_r):
+            r_start = cr * tile_r
+            spans = {fold_axis: (n_start, tile_n), scan_axis: (r_start, tile_r)}
+            step_sizes = {**size_map, fold_axis: tile_n, scan_axis: tile_r}
+            args = {
+                **{
+                    name: _pad_axes(inputs[name], spec.inputs[name].axes, spans)
+                    for name in spec.inputs
+                },
+                **{f"scan_prefix.{k}": v for k, v in ckpt_es[cn][cr].items()},
+                **{
+                    f"fold_accumulator.{k}": _pad_axes(
+                        acc_f[k], acc_f_axes[k], {scan_axis: (r_start, tile_r)}
+                    )
+                    for k in acc_f
+                },
+            }
+            res_a = _execute_region(
+                program.embed_scan_fold_partials,
+                args,
+                axis_sizes=step_sizes,
+                domain_valid=_valid_bnr(n_start, tile_n, r_start, tile_r),
+            )
+            partials_a.append(
+                {k.removeprefix("scan_accumulator."): v for k, v in res_a.items()}
+            )
+        running_a = _expand_id(
+            program.scan_accumulator_identity,
+            "scan_accumulator",
+            spec.scan_batch_axes,
+            comb_sizes,
+        )
+        for cr in range(c_r - 1, -1, -1):
+            ckpt_as[cn][cr] = dict(running_a)
+            comb_args = {
+                **{f"left.{k}": v for k, v in partials_a[cr].items()},
+                **{f"right.{k}": v for k, v in running_a.items()},
+            }
+            comb_a = _execute_region(
+                program.scan_accumulator_combine, comb_args, axis_sizes=comb_sizes
+            )
+            running_a = {
+                k.removeprefix("scan_accumulator."): v for k, v in comb_a.items()
+            }
+
+    # 5. Backward Stage B3: finalize_scan_fold_vjp across (cn, cr) -> grad_inputs
+    gradients: dict[str, Any] = {
+        name: torch.zeros(
+            tuple(int(size_map[a]) for a in in_spec.axes), dtype=dtypes[in_spec.dtype]
+        )
+        for name, in_spec in spec.inputs.items()
+        if in_spec.differentiable
+    }
+    for cn in range(c_n):
+        n_start = cn * tile_n
+        n_end = min(n_extent, n_start + tile_n)
+        n_valid = n_end - n_start
+        for cr in range(c_r):
+            r_start = cr * tile_r
+            r_end = min(r_extent, r_start + tile_r)
+            r_valid = r_end - r_start
+            spans = {fold_axis: (n_start, tile_n), scan_axis: (r_start, tile_r)}
+            step_sizes = {**size_map, fold_axis: tile_n, scan_axis: tile_r}
+            args = {
+                **{
+                    name: _pad_axes(inputs[name], spec.inputs[name].axes, spans)
+                    for name in spec.inputs
+                },
+                **{f"scan_prefix.{k}": v for k, v in ckpt_es[cn][cr].items()},
+                **{f"scan_suffix_acc.{k}": v for k, v in ckpt_as[cn][cr].items()},
+                **{
+                    f"fold_accumulator.{k}": _pad_axes(
+                        acc_f[k], acc_f_axes[k], {scan_axis: (r_start, tile_r)}
+                    )
+                    for k in acc_f
+                },
+            }
+            res_g = _execute_region(
+                program.finalize_scan_fold_vjp,
+                args,
+                axis_sizes=step_sizes,
+                domain_valid=_valid_bnr(n_start, tile_n, r_start, tile_r),
+            )
+            for res_name, val in res_g.items():
+                in_name = res_name.removeprefix("partial_grad_input.")
+                in_axes = spec.inputs[in_name].axes
+                dst_sl = [slice(None)] * val.ndim
+                src_sl = [slice(None)] * val.ndim
+                if fold_axis in in_axes:
+                    d_n = in_axes.index(fold_axis)
+                    dst_sl[d_n] = slice(n_start, n_end)
+                    src_sl[d_n] = slice(0, n_valid)
+                if scan_axis in in_axes:
+                    d_r = in_axes.index(scan_axis)
+                    dst_sl[d_r] = slice(r_start, r_end)
+                    src_sl[d_r] = slice(0, r_valid)
+                gradients[in_name][tuple(dst_sl)] += val[tuple(src_sl)]
 
     return outputs, gradients

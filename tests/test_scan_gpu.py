@@ -578,3 +578,58 @@ def test_gpu_analyze_and_tune_affine_and_affine_lws_scan():
     )
     assert res_lws.selected is not None
     assert not [m for m in res_lws.measurements if m.failure]
+
+
+def test_vectorized_lower_scan_emits_no_serial_loop_and_handles_edge_cases():
+    """Verify builtin monoids emit vectorized ct.mma scans (no serial loop) and handle hard resets / tile.r=1."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
+    from cutilereduce.backends.cutile._codegen_scan import (
+        emit_cutile_scan_backward_source,
+        emit_cutile_scan_forward_source,
+    )
+
+    backend = CuTileBackend()
+    g = torch.Generator(device="cuda").manual_seed(2026)
+
+    # 1. Inspect generated CuTile source for Affine and AffineLWS scans:
+    #    no serial `for scan_` loop in either forward or backward, and ct.mma is emitted.
+    for op, sizes in (
+        (_make_affine_scan_op(), {"b": 4, "r": 64, "d": 16}),
+        (_make_affine_lws_scan_op(), {"b": 4, "r": 64, "d": 16}),
+    ):
+        prog = op.lower(backward=True)
+        cand = ScanCandidate((("tile.b", 1), ("tile.r", 16)), backward=True)
+        fwd_src = emit_cutile_scan_forward_source(prog, sizes, cand)
+        bwd_src = emit_cutile_scan_backward_source(prog, sizes, cand)
+        assert "for scan_" not in fwd_src
+        assert "for scan_" not in bwd_src
+        assert "ct.mma(" in fwd_src
+        assert "ct.mma(" in bwd_src
+
+    # 2. Hard reset (s = -100) inside a tile + ragged R + tile.r = 1 edge case on Affine scan
+    op_aff = _make_affine_scan_op()
+    for r_size, tile_r in ((35, 16), (9, 1)):
+        sizes = {"b": 3, "r": r_size, "d": 8}
+        cand = ScanCandidate((("tile.b", 1), ("tile.r", tile_r)), backward=True)
+        compiled = backend.compile_scan(op_aff.lower(backward=True), sizes, cand)
+        s = (-0.1 * torch.rand(3, r_size, device="cuda", generator=g))
+        s[:, r_size // 2] = -100.0
+        s = s.detach().requires_grad_(True)
+        v = torch.randn(3, r_size, 8, device="cuda", generator=g).detach().requires_grad_(True)
+        cot = torch.randn(3, r_size, 8, device="cuda", generator=g)
+
+        out = compiled(s, v)
+        ds, dv = torch.autograd.grad((out * cot).sum(), (s, v))
+        s_ref = s.detach().clone().requires_grad_(True)
+        v_ref = v.detach().clone().requires_grad_(True)
+        out_ref = _ref_affine_scan(s_ref, v_ref)
+        ds_ref, dv_ref = torch.autograd.grad((out_ref * cot).sum(), (s_ref, v_ref))
+
+        assert torch.isfinite(out).all()
+        assert torch.isfinite(ds).all()
+        assert torch.isfinite(dv).all()
+        torch.testing.assert_close(out, out_ref, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(ds, ds_ref, rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(dv, dv_ref, rtol=2e-3, atol=2e-3)

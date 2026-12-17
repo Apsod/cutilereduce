@@ -708,13 +708,11 @@ def test_affine_map_finalize_vjp_uses_explicit_prefix():
         "f",
         "d",
     )
-    scan_prefixes = tuple(
-        node for node in program.nodes if node.op == "associative_scan_prefix"
+    assert not any(
+        node.op == "associative_scan_prefix" for node in program.nodes
     )
-    assert {node.axes for node in scan_prefixes} == {
-        ("b", "f"),
-        ("b", "f", "d"),
-    }
+    assert ("f__src", "f") in program.axis_aliases
+    assert any(node.op == "contract" for node in program.nodes)
     assert program.output_node("updated_prefix.acting.value").axes == ("b",)
     assert program.output_node("updated_prefix.payload.value").axes == (
         "b",
@@ -839,3 +837,54 @@ def test_cse_deduplicates_comparisons_and_preserves_tile_mask():
     ctx2.materialize("masked", masked)
     region = program_to_region(ctx2.finish())
     assert discover_tile_mask(region) is not None
+
+
+def test_rename_axis_outer_difference_contract_vjp_and_cost():
+    import torch
+
+    from cutilereduce.backends.reference import _execute_region
+    from cutilereduce.ir.autodiff import vjp
+    from cutilereduce.ir.cost import analyze_region
+    from cutilereduce.ir.passes import optimize_program, program_to_region
+
+    ctx = TensorBuilder(("b", "r", "d"))
+    c = ctx.input("c", ("b", "r"), "float32")
+    u = ctx.input("u", ("b", "r", "d"), "float32")
+    idx_dst = ctx.axis_index("r", "int32")
+    idx_src = ctx.rename_axis(idx_dst, "r", "r__src")
+    c_src = ctx.rename_axis(c, "r", "r__src")
+    u_src = ctx.rename_axis(u, "r", "r__src")
+    mask = ctx.compare("gt", idx_dst, idx_src)
+    L = ctx.where(mask, ctx.exp(ctx.where(mask, c - c_src, 0.0)), 0.0)
+    out = ctx.contract(L, u_src, over=("r__src",))
+    cot = ctx.input("cot", ("b", "r", "d"), "float32")
+    grads = vjp(ctx, [(out, cot)], wrt={"c": c, "u": u})
+    ctx.materialize("out", out)
+    ctx.materialize("dc", grads["c"])
+    ctx.materialize("du", grads["u"])
+
+    prog = optimize_program(ctx.finish())
+    assert ("r__src", "r") in prog.axis_aliases
+    region = program_to_region(prog)
+    assert ("r__src", "r") in region.axis_aliases
+
+    # Cost analysis must resolve r__src -> r symbolically with no stray r__src symbols
+    cost = analyze_region(region)
+    bound = cost.subs({"b": 2, "r": 8, "d": 4})
+    assert int(bound.work.contraction_flops) > 0
+
+    g = torch.Generator().manual_seed(0)
+    c_t = (-0.1 * torch.rand(2, 6, generator=g)).cumsum(-1).requires_grad_(True)
+    u_t = torch.randn(2, 6, 4, generator=g, requires_grad=True)
+    cot_t = torch.randn(2, 6, 4, generator=g)
+    res = _execute_region(region, {"c": c_t.detach(), "u": u_t.detach(), "cot": cot_t})
+
+    idx = torch.arange(6)
+    m = idx[:, None] > idx[None, :]
+    L_ref = torch.where(m, torch.exp(torch.where(m, c_t[:, :, None] - c_t[:, None, :], 0.0)), 0.0)
+    out_ref = torch.einsum("bij,bjd->bid", L_ref, u_t)
+    dc_ref, du_ref = torch.autograd.grad((out_ref * cot_t).sum(), (c_t, u_t))
+
+    torch.testing.assert_close(res["out"], out_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(res["dc"], dc_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(res["du"], du_ref, rtol=1e-5, atol=1e-5)

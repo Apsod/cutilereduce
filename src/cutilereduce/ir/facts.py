@@ -540,7 +540,17 @@ def slice_region_by_results(
         if any(a in n.axes for n in new_nodes)
         or any(n.op == "axis_index" and n.attribute("axis") == a for n in new_nodes)
     )
-    return TensorRegion(used_axes, tuple(new_nodes), tuple(new_args), new_results)
+    used_set = set(used_axes)
+    used_aliases = tuple(
+        (alias, root) for alias, root in region.axis_aliases if alias in used_set
+    )
+    return TensorRegion(
+        used_axes,
+        tuple(new_nodes),
+        tuple(new_args),
+        new_results,
+        axis_aliases=used_aliases,
+    )
 
 
 def _collect_stage2_groups_and_frontier(
@@ -974,7 +984,17 @@ def extract_chunked_frontier_subregions(
             if any(a in n.axes for n in new_nodes)
             or any(n.op == "axis_index" and n.attribute("axis") == a for n in new_nodes)
         )
-        return TensorRegion(used_axes, tuple(new_nodes), tuple(new_args), new_results)
+        used_set = set(used_axes)
+        used_aliases = tuple(
+            (alias, root) for alias, root in region.axis_aliases if alias in used_set
+        )
+        return TensorRegion(
+            used_axes,
+            tuple(new_nodes),
+            tuple(new_args),
+            new_results,
+            axis_aliases=used_aliases,
+        )
 
     # Phase 1 subregion: backward slice of stage1_results + frontier_values.
     p1_results = (

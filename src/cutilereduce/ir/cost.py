@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from cutilereduce.core import symbolic as sym
-from .core import ContractionAxes, TensorProgram, TensorRegion
+from .core import ContractionAxes, TensorProgram, TensorRegion, resolve_axis_aliases
 from .ops import ELEMENTWISE_OPS, multiplication_chain
 
 DTYPE_BYTES = {
@@ -96,8 +96,10 @@ def analyze_region(region: TensorRegion | TensorProgram, extents=None) -> Region
     associative invocations are counted once. Unknown operations fail explicitly.
     The live-byte estimate is a conservative dense SSA bound, not register usage.
     """
-    sizes = {axis: sym.Symbol(axis) for axis in region.axes}
-    sizes.update(extents or {})
+    alias_names = {alias for alias, _ in region.axis_aliases}
+    base_sizes = {axis: sym.Symbol(axis) for axis in region.axes if axis not in alias_names}
+    base_sizes.update(extents or {})
+    sizes = resolve_axis_aliases(region.axis_aliases, base_sizes)
     nodes = region.nodes
     results = region.results if isinstance(region, TensorRegion) else region.outputs
     arguments = (region.arguments if isinstance(region, TensorRegion) else
@@ -125,7 +127,7 @@ def analyze_region(region: TensorRegion | TensorProgram, extents=None) -> Region
     peaks = [0]
     live = {}
     free_ops = {"argument", "input", "constant", "full", "zero", "axis_index",
-                "domain_valid", "stop_gradient", "materialize"}
+                "domain_valid", "stop_gradient", "materialize", "rename_axis"}
     transcendental_ops = {"exp", "exp2", "log", "log2", "log1p", "expm1",
                           "sin", "cos", "atan2", "tanh", "sigmoid", "sqrt", "rsqrt"}
     for node in nodes:

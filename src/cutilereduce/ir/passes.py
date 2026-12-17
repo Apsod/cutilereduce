@@ -68,7 +68,7 @@ def _region_noop_when_false(region: TensorRegion, cond_id: int) -> bool:
                 val = vals[2]
             elif vals[1] is not None and vals[1] == vals[2]:
                 val = vals[1]
-        elif op in {"stop_gradient", "cast"} and len(vals) == 1:
+        elif op in {"stop_gradient", "cast", "rename_axis"} and len(vals) == 1:
             val = vals[0]
         elif op in {"exp", "exp2"} and len(vals) == 1:
             if vals[0] == float("-inf"):
@@ -366,7 +366,9 @@ def _renumber(
         if node.id in kept
     )
     outputs = tuple((name, remap[node_id]) for name, node_id in program.outputs)
-    return TensorProgram(program.axes, nodes, outputs)
+    return TensorProgram(
+        program.axes, nodes, outputs, axis_aliases=program.axis_aliases
+    )
 
 
 def simplify_constants(program: TensorProgram) -> TensorProgram:
@@ -720,6 +722,7 @@ def simplify_constants(program: TensorProgram) -> TensorProgram:
         program.axes,
         tuple(nodes),
         tuple((name, remap[node_id]) for name, node_id in program.outputs),
+        axis_aliases=program.axis_aliases,
     )
 
 
@@ -807,6 +810,7 @@ def eliminate_common_subexpressions(program: TensorProgram) -> TensorProgram:
         program.axes,
         tuple(nodes),
         tuple((name, remap[node_id]) for name, node_id in program.outputs),
+        axis_aliases=program.axis_aliases,
     )
 
 
@@ -949,6 +953,7 @@ def discover_contractions(program: TensorProgram) -> TensorProgram:
         program.axes,
         tuple(nodes),
         tuple((name, remap[node_id]) for name, node_id in program.outputs),
+        axis_aliases=program.axis_aliases,
     )
     return eliminate_dead_code(rewritten)
 
@@ -980,7 +985,9 @@ def canonicalize_contractions(program: TensorProgram) -> TensorProgram:
             dtype=node.dtype,
             attributes=tuple(attributes),
         )
-    return TensorProgram(program.axes, tuple(nodes), program.outputs)
+    return TensorProgram(
+        program.axes, tuple(nodes), program.outputs, axis_aliases=program.axis_aliases
+    )
 
 
 def realize_contraction_precision(region: TensorRegion) -> TensorRegion:
@@ -1033,14 +1040,22 @@ def realize_contraction_precision(region: TensorRegion) -> TensorRegion:
             )
         )
     symbolic = eliminate_dead_code(
-        TensorProgram(region.axes, tuple(nodes), region.results)
+        TensorProgram(
+            region.axes, tuple(nodes), region.results, axis_aliases=region.axis_aliases
+        )
     )
     arguments = tuple(
         (str(_attribute(node, "name")), node.id)
         for node in symbolic.nodes
         if node.op == "argument"
     )
-    return TensorRegion(symbolic.axes, symbolic.nodes, arguments, symbolic.outputs)
+    return TensorRegion(
+        symbolic.axes,
+        symbolic.nodes,
+        arguments,
+        symbolic.outputs,
+        axis_aliases=symbolic.axis_aliases,
+    )
 
 
 def plan_materializations(program: TensorProgram) -> TensorProgram:
@@ -1079,7 +1094,13 @@ def program_to_region(program: TensorProgram) -> TensorRegion:
             result_ids.append((name, node_id))
     kept = set(range(len(program.nodes))) - removable
     symbolic = _renumber(
-        TensorProgram(program.axes, program.nodes, tuple(result_ids)), kept
+        TensorProgram(
+            program.axes,
+            program.nodes,
+            tuple(result_ids),
+            axis_aliases=program.axis_aliases,
+        ),
+        kept,
     )
     symbolic = simplify_constants(symbolic)
     symbolic = eliminate_common_subexpressions(symbolic)
@@ -1097,13 +1118,21 @@ def program_to_region(program: TensorProgram) -> TensorRegion:
         )
         for node in symbolic.nodes
     )
-    symbolic = TensorProgram(symbolic.axes, nodes, symbolic.outputs)
+    symbolic = TensorProgram(
+        symbolic.axes, nodes, symbolic.outputs, axis_aliases=symbolic.axis_aliases
+    )
     arguments = tuple(
         (str(_attribute(node, "name")), node.id)
         for node in symbolic.nodes
         if node.op == "argument"
     )
-    return TensorRegion(symbolic.axes, symbolic.nodes, arguments, symbolic.outputs)
+    return TensorRegion(
+        symbolic.axes,
+        symbolic.nodes,
+        arguments,
+        symbolic.outputs,
+        axis_aliases=symbolic.axis_aliases,
+    )
 
 
 def specialize_full_domain(region: TensorRegion) -> TensorRegion:
@@ -1128,7 +1157,9 @@ def specialize_full_domain(region: TensorRegion) -> TensorRegion:
         else node
         for node in region.nodes
     )
-    symbolic = TensorProgram(region.axes, replaced, region.results)
+    symbolic = TensorProgram(
+        region.axes, replaced, region.results, axis_aliases=region.axis_aliases
+    )
     symbolic = simplify_constants(symbolic)
     symbolic = eliminate_common_subexpressions(symbolic)
     live: set[int] = set()
@@ -1147,7 +1178,13 @@ def specialize_full_domain(region: TensorRegion) -> TensorRegion:
         if node.op == "argument"
     }
     arguments = tuple((name, arg_by_name[name]) for name, _ in region.arguments)
-    return TensorRegion(symbolic.axes, symbolic.nodes, arguments, symbolic.outputs)
+    return TensorRegion(
+        symbolic.axes,
+        symbolic.nodes,
+        arguments,
+        symbolic.outputs,
+        axis_aliases=symbolic.axis_aliases,
+    )
 
 
 @dataclass(frozen=True)

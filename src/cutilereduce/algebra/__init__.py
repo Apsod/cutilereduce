@@ -41,6 +41,7 @@ from .lws import (
     LWSExecutionMonoid,
     LWSExecutionState,
     LWSFactor,
+    LogScaledSumMonoid,
     LogWeightedMonoid,
     LogWeightedSum,
 )
@@ -78,6 +79,7 @@ __all__ = [
     "LogPolarExecutionState",
     "LogPolarMonoid",
     "LogPolarValue",
+    "LogScaledSumMonoid",
     "LogScaleAffine",
     "LogSumExp",
     "LogWeightedMonoid",

@@ -8,6 +8,7 @@ from .add import Add, AddMonoid, ScalarRecord
 from .base import (
     AlgebraValue,
     CompositeValue,
+    ScanResult,
     StructuredValue,
     TensorField,
 )
@@ -15,6 +16,7 @@ from .lws import (
     LWSExecutionMonoid,
     LWSExecutionState,
     LWSFactor,
+    LogScaledSumMonoid,
     LogWeightedMonoid,
     LogWeightedSum,
 )
@@ -99,6 +101,75 @@ class AffineLWSMonoid(SemidirectProductMonoid):
             }
         )
 
+    def lower_scan(
+        self,
+        values: CompositeValue,
+        *,
+        scan_axis: str,
+        initial: CompositeValue,
+        reverse: bool = False,
+    ) -> ScanResult[CompositeValue]:
+        from .lowering import lower_scan
+
+        self.validate(values, label="affine-LWS scan values")
+        self.validate(initial, label="affine-LWS scan initial")
+        ctx = current_builder()
+        scale = values["acting"]["value"]
+        payload = values["payload"]
+        init_scale = initial["acting"]["value"]
+        init_payload = initial["payload"]
+        folded = self.lower_fold(values, fold_axes=(scan_axis,))
+        assert folded is not None
+        if not reverse:
+            cs_excl = scan_sum(
+                scale, over=scan_axis, exclusive=True, reverse=False
+            )
+            cs_incl = cs_excl + scale
+            shifted_in = self.action(ScalarRecord(value=-cs_incl), payload)
+            tile_scan = lower_scan(
+                ctx,
+                self.payload,
+                shifted_in,
+                scan_axis=scan_axis,
+                initial=self.payload.identity(),
+                reverse=False,
+            )
+            shifted_tile = self.action(
+                ScalarRecord(value=cs_excl), tile_scan.prefixes
+            )
+            shifted_init = self.action(
+                ScalarRecord(value=cs_excl), init_payload
+            )
+            prefixes = CompositeValue(
+                {
+                    "acting": ScalarRecord(value=init_scale + cs_excl),
+                    "payload": self.payload.combine(shifted_init, shifted_tile),
+                }
+            )
+            final = self.combine(initial, folded)
+        else:
+            suffix_s = scan_sum(
+                scale, over=scan_axis, exclusive=True, reverse=True
+            )
+            shift = suffix_s + init_scale
+            shifted_in = self.action(ScalarRecord(value=shift), payload)
+            payload_scan = lower_scan(
+                ctx,
+                self.payload,
+                shifted_in,
+                scan_axis=scan_axis,
+                initial=init_payload,
+                reverse=True,
+            )
+            prefixes = CompositeValue(
+                {
+                    "acting": ScalarRecord(value=shift),
+                    "payload": payload_scan.prefixes,
+                }
+            )
+            final = self.combine(folded, initial)
+        return ScanResult(prefixes=prefixes, final=final)
+
 
 class AffineLWSExecutionMonoid(SemidirectProductMonoid):
     def __init__(
@@ -144,6 +215,75 @@ class AffineLWSExecutionMonoid(SemidirectProductMonoid):
             }
         )
 
+    def lower_scan(
+        self,
+        values: CompositeValue,
+        *,
+        scan_axis: str,
+        initial: CompositeValue,
+        reverse: bool = False,
+    ) -> ScanResult[CompositeValue]:
+        from .lowering import lower_scan
+
+        self.validate(values, label="affine-LWS execution scan values")
+        self.validate(initial, label="affine-LWS execution scan initial")
+        ctx = current_builder()
+        scale = values["acting"]["value"]
+        payload = values["payload"]
+        init_scale = initial["acting"]["value"]
+        init_payload = initial["payload"]
+        folded = self.lower_fold(values, fold_axes=(scan_axis,))
+        assert folded is not None
+        if not reverse:
+            cs_excl = scan_sum(
+                scale, over=scan_axis, exclusive=True, reverse=False
+            )
+            cs_incl = cs_excl + scale
+            shifted_in = self.action(ScalarRecord(value=-cs_incl), payload)
+            tile_scan = lower_scan(
+                ctx,
+                self.payload,
+                shifted_in,
+                scan_axis=scan_axis,
+                initial=self.payload.identity(),
+                reverse=False,
+            )
+            shifted_tile = self.action(
+                ScalarRecord(value=cs_excl), tile_scan.prefixes
+            )
+            shifted_init = self.action(
+                ScalarRecord(value=cs_excl), init_payload
+            )
+            prefixes = CompositeValue(
+                {
+                    "acting": ScalarRecord(value=init_scale + cs_excl),
+                    "payload": self.payload.combine(shifted_init, shifted_tile),
+                }
+            )
+            final = self.combine(initial, folded)
+        else:
+            suffix_s = scan_sum(
+                scale, over=scan_axis, exclusive=True, reverse=True
+            )
+            shift = suffix_s + init_scale
+            shifted_in = self.action(ScalarRecord(value=shift), payload)
+            payload_scan = lower_scan(
+                ctx,
+                self.payload,
+                shifted_in,
+                scan_axis=scan_axis,
+                initial=init_payload,
+                reverse=True,
+            )
+            prefixes = CompositeValue(
+                {
+                    "acting": ScalarRecord(value=shift),
+                    "payload": payload_scan.prefixes,
+                }
+            )
+            final = self.combine(folded, initial)
+        return ScanResult(prefixes=prefixes, final=final)
+
 
 class AffineLWS(SemidirectProductAlgebra):
     """Log-scale affine action with LWS-style payload addition."""
@@ -171,7 +311,7 @@ class AffineLWS(SemidirectProductAlgebra):
         self.accumulator = ProductMonoid(
             {
                 "acting": AddMonoid(dtype=dtype),
-                "payload": LogWeightedMonoid(
+                "payload": LogScaledSumMonoid(
                     {"weight": scalar, "value": vector}, dtype
                 ),
             }

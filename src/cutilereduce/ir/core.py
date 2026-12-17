@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -130,6 +130,26 @@ class TensorNode:
         return self.op in {"input", "materialize"}
 
 
+def resolve_axis_aliases[T](
+    axis_aliases: tuple[tuple[str, str], ...],
+    mapping: Mapping[str, T],
+) -> dict[str, T]:
+    """Return a copy of ``mapping`` with aliased axes resolved to their root entries."""
+    resolved = dict(mapping)
+    if not axis_aliases:
+        return resolved
+    alias_map = dict(axis_aliases)
+    for alias in alias_map:
+        if alias in resolved:
+            continue
+        root = alias_map[alias]
+        while root in alias_map and root not in resolved:
+            root = alias_map[root]
+        if root in resolved:
+            resolved[alias] = resolved[root]
+    return resolved
+
+
 @dataclass(frozen=True)
 class TensorProgram:
     """A topologically ordered tensor program with explicit output stores."""
@@ -137,6 +157,7 @@ class TensorProgram:
     axes: tuple[str, ...]
     nodes: tuple[TensorNode, ...]
     outputs: tuple[tuple[str, int], ...]
+    axis_aliases: tuple[tuple[str, str], ...] = ()
 
     def node(self, node_id: int) -> TensorNode:
         return self.nodes[node_id]
@@ -214,6 +235,7 @@ class TensorRegion:
     nodes: tuple[TensorNode, ...]
     arguments: tuple[tuple[str, int], ...]
     results: tuple[tuple[str, int], ...]
+    axis_aliases: tuple[tuple[str, str], ...] = ()
 
     @property
     def outputs(self) -> tuple[tuple[str, int], ...]:
@@ -226,7 +248,9 @@ class TensorRegion:
 
     def as_program(self) -> TensorProgram:
         """View the region as IR without introducing materialization nodes."""
-        return TensorProgram(self.axes, self.nodes, self.results)
+        return TensorProgram(
+            self.axes, self.nodes, self.results, axis_aliases=self.axis_aliases
+        )
 
     def format(self) -> str:
         argument_ids = {node_id for _, node_id in self.arguments}
@@ -482,6 +506,45 @@ class TensorBuilder:
         self.precision_policy = precision_policy
         self.nodes: list[TensorNode] = []
         self.outputs: list[tuple[str, int]] = []
+        self._axis_aliases: dict[str, str] = {}
+
+    def rename_axis(
+        self, value: TensorValue, old_axis: str, new_axis: str
+    ) -> TensorValue:
+        """View ``value`` with ``old_axis`` renamed to a tile-local alias ``new_axis``."""
+        self._value(value, value.dtype)
+        if old_axis not in value.axes:
+            raise ValueError(f"cannot rename absent axis {old_axis!r} on {value.axes}")
+        if old_axis == new_axis:
+            return value
+        if new_axis in value.axes:
+            raise ValueError(
+                f"target axis {new_axis!r} already present in {value.axes}"
+            )
+        root = self._axis_aliases.get(old_axis, old_axis)
+        if new_axis not in self.axes:
+            self._axis_aliases[new_axis] = root
+            insert_at = self.axes.index(old_axis) + 1
+            self.axes = (
+                *self.axes[:insert_at],
+                new_axis,
+                *self.axes[insert_at:],
+            )
+        else:
+            existing_root = self._axis_aliases.get(new_axis, new_axis)
+            if existing_root != root:
+                raise ValueError(
+                    f"axis {new_axis!r} belongs to {existing_root!r}, cannot alias {root!r}"
+                )
+        new_axes = tuple(new_axis if a == old_axis else a for a in value.axes)
+        return self._add(
+            "rename_axis",
+            (value,),
+            new_axes,
+            value.dtype,
+            old=old_axis,
+            new=new_axis,
+        )
 
     def _ordered(self, axes: set[str]) -> tuple[str, ...]:
         unknown = axes - set(self.axes)
@@ -968,7 +1031,12 @@ class TensorBuilder:
         return result
 
     def finish(self) -> TensorProgram:
-        return TensorProgram(self.axes, tuple(self.nodes), tuple(self.outputs))
+        return TensorProgram(
+            self.axes,
+            tuple(self.nodes),
+            tuple(self.outputs),
+            axis_aliases=tuple(self._axis_aliases.items()),
+        )
 
 
 class TensorRegionBuilder(TensorBuilder):
@@ -1009,6 +1077,7 @@ class TensorRegionBuilder(TensorBuilder):
             tuple(self.nodes),
             tuple(self.arguments),
             tuple(self.outputs),
+            axis_aliases=tuple(self._axis_aliases.items()),
         )
 
 
@@ -1023,5 +1092,6 @@ __all__ = [
     "TensorSignature",
     "TensorValue",
     "current_builder",
+    "resolve_axis_aliases",
     "trace_scope",
 ]

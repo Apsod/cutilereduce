@@ -825,12 +825,19 @@ class RegionFusion:
                     lines.append(
                         f"{ind}if (vec_{sub_k}) for (; j + Vec::size() <= strip_len; j += Vec::size()) {{"
                     )
+                    vec_pre_1d: dict[int, str] = {}
                     for i in g.leaves:
                         if i in pipeline.ephemeral_outputs:
                             lines.append(f"{ind}  Vec a{i} = Vec::loadu(scratch_{i} + j);")
                         elif i in pipeline.outputs:
                             lines.append(
                                 f"{ind}  Vec a{i} = Vec::loadu(out_{i} + row0 + j);"
+                            )
+                        elif region.nodes[i].dtype in _INT_DTYPES:
+                            vec_pre_1d[i] = (
+                                f"p{i}[0]"
+                                if strides[i] == "0"
+                                else f"p{i}[row0 + j + lane]"
                             )
                         elif region.nodes[i].dtype == "bool":
                             if strides[i] == "0":
@@ -842,7 +849,7 @@ class RegionFusion:
                         else:
                             lines.append(f"{ind}  Vec a{i} = Vec::loadu(p{i} + row0 + j);")
                     expr_lines, expressions = self.expressions(
-                        g, vector=True, scalar=scalar
+                        g, vector=True, scalar=scalar, precomputed=vec_pre_1d
                     )
                     lines.extend(f"{ind}  {line}" for line in expr_lines)
                     for oid, expr in zip(g.roots, expressions, strict=True):
@@ -858,7 +865,7 @@ class RegionFusion:
                     elif i in pipeline.outputs:
                         lines.append(f"{ind}  {scalar} a{i} = out_{i}[row0 + j];")
                     else:
-                        leaf_ctype = "bool" if region.nodes[i].dtype == "bool" else scalar
+                        leaf_ctype = _leaf_ctype(region.nodes[i].dtype, scalar)
                         lines.append(
                             f"{ind}  {leaf_ctype} a{i} = p{i}[{offset(i, outer_axes, '(row0 + j)')}];"
                         )
@@ -887,11 +894,17 @@ class RegionFusion:
                     lines.append(f"{oind}Vec accumulated({initial});")
                     lines.append(f"{oind}for (int64_t j = 0; j < {step_inner}; ++j) {{")
                     jind = oind + "  "
+                    vec_pre_ov: dict[int, str] = {}
                     for i in g.leaves:
                         if i in pipeline.ephemeral_outputs:
                             lines.append(f"{jind}Vec a{i} = Vec::loadu(scratch_{i} + r_idx);")
                         elif i in pipeline.outputs:
                             lines.append(f"{jind}Vec a{i} = Vec::loadu(out_{i} + row0 + r_idx);")
+                        elif region.nodes[i].dtype in _INT_DTYPES:
+                            if outer_strides[i] == "0":
+                                vec_pre_ov[i] = f"p{i}[{offset(i, active_step_inner, 'j')}]"
+                            else:
+                                vec_pre_ov[i] = f"p{i}[({offset(i, active_step_inner, 'j')}) + row0 + r_idx + lane]"
                         elif region.nodes[i].dtype == "bool":
                             if outer_strides[i] == "0":
                                 lines.append(f"{jind}Vec a{i} = p{i}[{offset(i, active_step_inner, 'j')}] ? (Vec(0) == Vec(0)) : (Vec(0) != Vec(0));")
@@ -905,7 +918,7 @@ class RegionFusion:
                                 f"{jind}Vec a{i} = Vec::loadu(p{i} + ({offset(i, active_step_inner, 'j')}) + row0 + r_idx);"
                             )
                     expr_lines, expressions = self.expressions(
-                        g, vector=True, scalar=scalar
+                        g, vector=True, scalar=scalar, precomputed=vec_pre_ov
                     )
                     lines.extend(f"{jind}{line}" for line in expr_lines)
                     expression = expressions[0]

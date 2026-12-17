@@ -6,13 +6,24 @@ from .add import Add, AddMonoid, ScalarRecord
 from .base import (
     AlgebraValue,
     CompositeValue,
+    ScanResult,
     StructuredValue,
     TensorField,
 )
-from .lws import LogWeightedMonoid
+from .lws import LogScaledSumMonoid, _rename_or_broadcast
 from .product import ProductMonoid
 from .semidirect import SemidirectProductAlgebra, SemidirectProductMonoid
-from ..ir import TensorValue, exp, reduce_sum, scan_sum
+from ..ir import (
+    TensorValue,
+    axis_index,
+    constant,
+    contract,
+    exp,
+    reduce_sum,
+    rename_axis,
+    scan_sum,
+    where,
+)
 
 
 def _scale_payload(acting: AlgebraValue, value: AlgebraValue) -> ScalarRecord:
@@ -56,6 +67,70 @@ class AffineMonoid(SemidirectProductMonoid):
             }
         )
 
+    def lower_scan(
+        self,
+        values: CompositeValue,
+        *,
+        scan_axis: str,
+        initial: CompositeValue,
+        reverse: bool = False,
+    ) -> ScanResult[CompositeValue]:
+        self.validate(values, label="affine scan values")
+        self.validate(initial, label="affine scan initial")
+        scale = values["acting"]["value"]
+        payload = values["payload"]["value"]
+        init_scale = initial["acting"]["value"]
+        init_payload = initial["payload"]["value"]
+        dtype = scale.dtype
+        src_axis = f"{scan_axis}__src"
+        idx_dst = axis_index(scan_axis, dtype="int32")
+        idx_src = rename_axis(idx_dst, scan_axis, src_axis)
+        payload_src = _rename_or_broadcast(payload, scan_axis, src_axis)
+        folded = self.lower_fold(values, fold_axes=(scan_axis,))
+        assert folded is not None
+        if not reverse:
+            cs_excl = scan_sum(
+                scale, over=scan_axis, exclusive=True, reverse=False
+            )
+            cs_incl = cs_excl + scale
+            cs_src = _rename_or_broadcast(cs_incl, scan_axis, src_axis)
+            mask = idx_dst > idx_src
+            safe_diff = where(mask, cs_excl - cs_src, constant(0.0, dtype))
+            decay_matrix = where(mask, exp(safe_diff), constant(0.0, dtype))
+            tile_payload = contract(
+                decay_matrix, payload_src, over=(src_axis,)
+            )
+            prefixes = CompositeValue(
+                {
+                    "acting": ScalarRecord(value=init_scale + cs_excl),
+                    "payload": ScalarRecord(
+                        value=exp(cs_excl) * init_payload + tile_payload
+                    ),
+                }
+            )
+            final = self.combine(initial, folded)
+        else:
+            suffix_s = scan_sum(
+                scale, over=scan_axis, exclusive=True, reverse=True
+            )
+            shifted_suffix = suffix_s + init_scale
+            weights_src = _rename_or_broadcast(
+                exp(shifted_suffix), scan_axis, src_axis
+            )
+            mask = idx_dst < idx_src
+            decay_matrix = where(mask, weights_src, constant(0.0, dtype))
+            tile_payload = contract(
+                decay_matrix, payload_src, over=(src_axis,)
+            )
+            prefixes = CompositeValue(
+                {
+                    "acting": ScalarRecord(value=shifted_suffix),
+                    "payload": ScalarRecord(value=init_payload + tile_payload),
+                }
+            )
+            final = self.combine(folded, initial)
+        return ScanResult(prefixes=prefixes, final=final)
+
 
 class LogScaleAffine(SemidirectProductAlgebra):
     """Affine maps ``x -> exp(scale) * x + payload`` under composition."""
@@ -77,7 +152,7 @@ class LogScaleAffine(SemidirectProductAlgebra):
         self.accumulator = ProductMonoid(
             {
                 "acting": AddMonoid(dtype=dtype),
-                "payload": LogWeightedMonoid(
+                "payload": LogScaledSumMonoid(
                     {"value": TensorField(resolved_axes, dtype)}, dtype
                 ),
             }

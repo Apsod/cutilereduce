@@ -10,6 +10,7 @@ from .base import (
     FinalizeContext,
     FoldAlgebra,
     Monoid,
+    ScanResult,
     StructuredValue,
     TensorField,
     TensorStructure,
@@ -17,6 +18,7 @@ from .base import (
 )
 from ..ir import (
     TensorValue,
+    axis_index,
     constant,
     contract,
     contract_accumulate,
@@ -27,8 +29,46 @@ from ..ir import (
     log2,
     reduce_max,
     reduce_sum,
+    rename_axis,
     where,
 )
+
+
+def _triangular_log_weights(
+    log_weight: TensorValue,
+    scan_axis: str,
+    *,
+    reverse: bool,
+    base2: bool,
+    dtype: str,
+) -> tuple[str, TensorValue, TensorValue, TensorValue]:
+    """Build tile-local triangular exclusive max and weights ``(src_axis, m_excl, nonempty, weights)``."""
+    src_axis = f"{scan_axis}__src"
+    idx_dst = axis_index(scan_axis, dtype="int32")
+    idx_src = rename_axis(idx_dst, scan_axis, src_axis)
+    mask = (idx_dst < idx_src) if reverse else (idx_dst > idx_src)
+    z_src = (
+        rename_axis(log_weight, scan_axis, src_axis)
+        if scan_axis in log_weight.axes
+        else log_weight
+    )
+    z_masked = where(mask, z_src, constant(float("-inf"), dtype))
+    m_excl = reduce_max(z_masked, (src_axis,))
+    nonempty = m_excl != float("-inf")
+    safe_m = where(nonempty, m_excl, constant(0.0, dtype))
+    active = mask & nonempty
+    exp_fn = exp2 if base2 else exp
+    shifted = where(active, z_src - safe_m, constant(0.0, dtype))
+    weights = where(active, exp_fn(shifted), constant(0.0, dtype))
+    return src_axis, m_excl, nonempty, weights
+
+
+def _rename_or_broadcast(
+    value: TensorValue, scan_axis: str, src_axis: str
+) -> TensorValue:
+    if scan_axis in value.axes:
+        return rename_axis(value, scan_axis, src_axis)
+    return value * full((src_axis,), 1.0, value.dtype)
 
 
 @record
@@ -161,6 +201,177 @@ class LogWeightedMonoid(Monoid[Any]):
             )
         return self.structure.construct(fields)
 
+    def lower_scan(
+        self,
+        values: StructuredValue,
+        *,
+        scan_axis: str,
+        initial: StructuredValue,
+        reverse: bool = False,
+    ) -> ScanResult[Any]:
+        self.validate(values, label="LWS scan values")
+        self.validate(initial, label="LWS scan initial")
+        log_fn = log2 if self.base2 else log
+        src_axis, m_excl, nonempty, weights = _triangular_log_weights(
+            values.log_weight,
+            scan_axis,
+            reverse=reverse,
+            base2=self.base2,
+            dtype=self.dtype,
+        )
+        normalizer = reduce_sum(weights, (src_axis,))
+        safe_normalizer = where(nonempty, normalizer, constant(1.0, self.dtype))
+        fields: dict[str, TensorValue] = {
+            "log_weight": where(
+                nonempty,
+                m_excl + log_fn(safe_normalizer),
+                constant(float("-inf"), self.dtype),
+            )
+        }
+        for name in self.payload_fields:
+            v_src = _rename_or_broadcast(values[name], scan_axis, src_axis)
+            payload = contract(weights, v_src, over=(src_axis,)) / safe_normalizer
+            fields[name] = where(
+                nonempty,
+                payload,
+                full(payload.axes, 0.0, payload.dtype),
+            )
+        tile_prefixes = self.structure.construct(fields)
+        prefixes = (
+            self.combine(tile_prefixes, initial)
+            if reverse
+            else self.combine(initial, tile_prefixes)
+        )
+        folded = self.lower_fold(values, fold_axes=(scan_axis,))
+        final = (
+            self.combine(folded, initial)
+            if reverse
+            else self.combine(initial, folded)
+        )
+        return ScanResult(prefixes=prefixes, final=final)
+
+
+class LogScaledSumMonoid(Monoid[Any]):
+    """Unnormalized log-scaled-sum monoid ``(log_weight, *payload_fields)``.
+
+    Represents ``exp(log_weight) * payload`` (or ``2**log_weight * payload`` when
+    ``base2=True``) without dividing by a normalizer or taking logarithms during
+    ``combine``, ``lower_fold``, or ``lower_scan``.
+    """
+
+    commutative = True
+
+    def __init__(
+        self,
+        payload_fields: Mapping[str, TensorField],
+        dtype: str = "float32",
+        *,
+        record_type: type[Any] | None = None,
+        base2: bool = False,
+    ):
+        if "log_weight" in payload_fields:
+            raise ValueError("LSS payload cannot contain a 'log_weight' field")
+        self.dtype = dtype
+        self.base2 = base2
+        self.payload_fields = dict(payload_fields)
+        self.structure = TensorStructure(
+            {"log_weight": TensorField(dtype=dtype), **self.payload_fields},
+            record_type=record_type,
+        )
+
+    def identity(self) -> Any:
+        return self.structure.construct(
+            {
+                "log_weight": constant(float("-inf"), self.dtype),
+                **{
+                    name: field.zeros()
+                    for name, field in self.payload_fields.items()
+                },
+            }
+        )
+
+    def combine(self, left: StructuredValue, right: StructuredValue) -> Any:
+        self.validate(left, label="left LSS value")
+        self.validate(right, label="right LSS value")
+        exp_fn = exp2 if self.base2 else exp
+        left_is_high = left.log_weight > right.log_weight
+        maximum = where(left_is_high, left.log_weight, right.log_weight)
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        left_weight = where(
+            nonempty,
+            exp_fn(left.log_weight - safe_maximum),
+            constant(0.0, self.dtype),
+        )
+        right_weight = where(
+            nonempty,
+            exp_fn(right.log_weight - safe_maximum),
+            constant(0.0, self.dtype),
+        )
+        fields: dict[str, TensorValue] = {"log_weight": maximum}
+        for name in self.payload_fields:
+            fields[name] = left_weight * left[name] + right_weight * right[name]
+        return self.structure.construct(fields)
+
+    def lower_fold(
+        self,
+        values: StructuredValue,
+        *,
+        fold_axes: tuple[str, ...],
+        domain_valid: TensorValue | None = None,
+    ) -> Any:
+        if domain_valid is not None:
+            return None
+        self.validate(values, label="LSS values")
+        exp_fn = exp2 if self.base2 else exp
+        maximum = reduce_max(values.log_weight, fold_axes)
+        nonempty = maximum != float("-inf")
+        safe_maximum = where(nonempty, maximum, constant(0.0, self.dtype))
+        weights = where(
+            nonempty,
+            exp_fn(values.log_weight - safe_maximum),
+            full(values.log_weight.axes, 0.0, self.dtype),
+        )
+        fields: dict[str, TensorValue] = {"log_weight": maximum}
+        for name in self.payload_fields:
+            fields[name] = contract(weights, values[name], over=fold_axes)
+        return self.structure.construct(fields)
+
+    def lower_scan(
+        self,
+        values: StructuredValue,
+        *,
+        scan_axis: str,
+        initial: StructuredValue,
+        reverse: bool = False,
+    ) -> ScanResult[Any]:
+        self.validate(values, label="LSS scan values")
+        self.validate(initial, label="LSS scan initial")
+        src_axis, m_excl, _, weights = _triangular_log_weights(
+            values.log_weight,
+            scan_axis,
+            reverse=reverse,
+            base2=self.base2,
+            dtype=self.dtype,
+        )
+        fields: dict[str, TensorValue] = {"log_weight": m_excl}
+        for name in self.payload_fields:
+            v_src = _rename_or_broadcast(values[name], scan_axis, src_axis)
+            fields[name] = contract(weights, v_src, over=(src_axis,))
+        tile_prefixes = self.structure.construct(fields)
+        prefixes = (
+            self.combine(tile_prefixes, initial)
+            if reverse
+            else self.combine(initial, tile_prefixes)
+        )
+        folded = self.lower_fold(values, fold_axes=(scan_axis,))
+        final = (
+            self.combine(folded, initial)
+            if reverse
+            else self.combine(initial, folded)
+        )
+        return ScanResult(prefixes=prefixes, final=final)
+
 
 class LWSExecutionMonoid(Monoid[LWSExecutionState]):
     """Stable execution carrier for an LWS with one tensor payload."""
@@ -200,13 +411,17 @@ class LWSExecutionMonoid(Monoid[LWSExecutionState]):
         left_is_high = left.maximum > right.maximum
         maximum = where(left_is_high, left.maximum, right.maximum)
         valid = maximum > float("-inf")
+        both_valid = (left.maximum > float("-inf")) & (right.maximum > float("-inf"))
+        safe_diff = where(
+            both_valid, left.maximum - right.maximum, constant(0.0, self.dtype)
+        )
         lo_scale = where(
-                valid, 
-                exp2(-abs(left.maximum - right.maximum)),
-                constant(0.0, self.dtype)
-                )
+            both_valid,
+            exp2(-abs(safe_diff)),
+            constant(0.0, self.dtype),
+        )
         hi_scale = where(
-                valid, constant(1.0, self.dtype), constant(0.0, self.dtype)
+            valid, constant(1.0, self.dtype), constant(0.0, self.dtype)
         )
 
         normalizer = (
@@ -322,6 +537,43 @@ class LWSExecutionMonoid(Monoid[LWSExecutionState]):
             maximum=maximum, normalizer=normalizer, numerator=numerator
         )
 
+    def lower_scan(
+        self,
+        values: LWSExecutionState,
+        *,
+        scan_axis: str,
+        initial: LWSExecutionState,
+        reverse: bool = False,
+    ) -> ScanResult[LWSExecutionState]:
+        self.validate(values, label="LWS execution scan values")
+        self.validate(initial, label="LWS execution scan initial")
+        src_axis, m_excl, _, weights = _triangular_log_weights(
+            values.maximum,
+            scan_axis,
+            reverse=reverse,
+            base2=True,
+            dtype=self.dtype,
+        )
+        norm_src = _rename_or_broadcast(values.normalizer, scan_axis, src_axis)
+        num_src = _rename_or_broadcast(values.numerator, scan_axis, src_axis)
+        tile_prefixes = LWSExecutionState(
+            maximum=m_excl,
+            normalizer=reduce_sum(weights * norm_src, (src_axis,)),
+            numerator=contract(weights, num_src, over=(src_axis,)),
+        )
+        prefixes = (
+            self.combine(tile_prefixes, initial)
+            if reverse
+            else self.combine(initial, tile_prefixes)
+        )
+        folded = self.lower_fold(values, fold_axes=(scan_axis,))
+        final = (
+            self.combine(folded, initial)
+            if reverse
+            else self.combine(initial, folded)
+        )
+        return ScanResult(prefixes=prefixes, final=final)
+
 
 class LogWeightedSum(
     FoldAlgebra[LWSFactor, LWSExecutionState, LWSAccumulator]
@@ -344,7 +596,7 @@ class LogWeightedSum(
             {"value": value}, dtype, record_type=LWSFactor
         )
         self.execution = LWSExecutionMonoid(resolved_axes, dtype)
-        self.accumulator = LogWeightedMonoid(
+        self.accumulator = LogScaledSumMonoid(
             {"scalar": scalar, "value": value},
             dtype,
             record_type=LWSAccumulator,
@@ -452,6 +704,7 @@ __all__ = [
     "LWSExecutionMonoid",
     "LWSExecutionState",
     "LWSFactor",
+    "LogScaledSumMonoid",
     "LogWeightedMonoid",
     "LogWeightedSum",
 ]

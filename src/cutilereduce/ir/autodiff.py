@@ -190,6 +190,15 @@ def vjp(
             case "cast":
                 if node.dtype in FLOAT_DTYPES and inputs[0].dtype in FLOAT_DTYPES:
                     add_input(0, ctx.cast(cotangent, inputs[0].dtype))
+            case "rename_axis":
+                old_axis = node.attribute("old")
+                new_axis = node.attribute("new")
+                if new_axis in cotangent.axes:
+                    add_input(0, ctx.rename_axis(cotangent, new_axis, old_axis))
+                else:
+                    add_input(
+                        0, cotangent * ctx.full(inputs[0].axes, 1.0, cotangent.dtype)
+                    )
             case "where" | "mask_identity":
                 zero = ctx.full(cotangent.axes, 0.0, cotangent.dtype)
                 add_input(1, ctx.where(inputs[0], cotangent, zero))

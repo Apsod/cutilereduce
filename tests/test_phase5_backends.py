@@ -473,7 +473,8 @@ def test_cutile_partial_fold_and_checkpointed_map_scan_realize_and_emit():
     assert "ct.store(checkpoint_execution_" in fwd_ckpt_src
     assert "ct.insert(" not in bwd_ckpt_src
     assert "ct.where(" in bwd_ckpt_src
-    assert "ct.extract(" in bwd_ckpt_src
+    assert "for scan_" not in bwd_ckpt_src
+    assert "ct.mma(" in bwd_ckpt_src
     assert "state_prefix_acting_value = next_prefix_acting_value" in bwd_ckpt_src
     assert "ct.mma(" not in bwd_ckpt_src.split("def embed_output_vjp_region", 1)[1].split("@ct.kernel", 1)[0]
 

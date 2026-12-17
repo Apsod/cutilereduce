@@ -17,7 +17,12 @@ from .algebra import (
     TensorStructure,
     value_leaves,
 )
-from .algebra.lowering import lower_fold, lower_fold_accumulate, lower_inclusive_scan
+from .algebra.lowering import (
+    lower_fold,
+    lower_fold_accumulate,
+    lower_inclusive_scan,
+    lower_scan,
+)
 from .backends.reference import _execute_region
 from .compiler.fold import FoldSpec, TensorSpec
 from .compiler.operator import FoldMaps, FoldOperator
@@ -221,9 +226,49 @@ def _check_monoid_laws(
         accum_masked = lower_fold_accumulate(
             fold_ctx, monoid, init, tile, fold_axes=("r",), domain_valid=valid
         )
+        scan_fwd = lower_scan(
+            fold_ctx, monoid, tile, scan_axis="r", initial=init, reverse=False
+        )
+        scan_rev = lower_scan(
+            fold_ctx, monoid, tile, scan_axis="r", initial=init, reverse=True
+        )
+        scan_fwd_masked = lower_scan(
+            fold_ctx,
+            monoid,
+            tile,
+            scan_axis="r",
+            initial=init,
+            reverse=False,
+            domain_valid=valid,
+        )
+        scan_rev_masked = lower_scan(
+            fold_ctx,
+            monoid,
+            tile,
+            scan_axis="r",
+            initial=init,
+            reverse=True,
+            domain_valid=valid,
+        )
         _yield_algebra_value(fold_ctx, folded_unmasked, "unmasked")
         _yield_algebra_value(fold_ctx, folded_masked, "masked")
         _yield_algebra_value(fold_ctx, accum_masked, "accum")
+        _yield_algebra_value(fold_ctx, scan_fwd.prefixes, "scan_fwd_prefix")
+        _yield_algebra_value(fold_ctx, scan_fwd.final, "scan_fwd_final")
+        _yield_algebra_value(fold_ctx, scan_rev.prefixes, "scan_rev_prefix")
+        _yield_algebra_value(fold_ctx, scan_rev.final, "scan_rev_final")
+        _yield_algebra_value(
+            fold_ctx, scan_fwd_masked.prefixes, "scan_fwd_masked_prefix"
+        )
+        _yield_algebra_value(
+            fold_ctx, scan_fwd_masked.final, "scan_fwd_masked_final"
+        )
+        _yield_algebra_value(
+            fold_ctx, scan_rev_masked.prefixes, "scan_rev_masked_prefix"
+        )
+        _yield_algebra_value(
+            fold_ctx, scan_rev_masked.final, "scan_rev_masked_final"
+        )
     fold_region = fold_ctx.finish_region()
 
     step_ctx = TensorRegionBuilder(all_axes)
@@ -330,6 +375,61 @@ def _check_monoid_laws(
             rtol=rtol,
             atol=atol,
         )
+
+    # Reference sequential forward & reverse exclusive scan (unmasked + masked)
+    for reverse, tag in ((False, "fwd"), (True, "rev")):
+        for use_mask, mtag in ((False, ""), (True, "_masked")):
+            state = {leaf: init_args[f"init.{leaf}"].clone() for leaf in ref_unmasked}
+            prefixes_by_step: dict[str, list[Any]] = {
+                leaf: [None] * r_ext for leaf in ref_unmasked
+            }
+            indices = range(r_ext - 1, -1, -1) if reverse else range(r_ext)
+            for r_idx in indices:
+                for leaf in ref_unmasked:
+                    prefixes_by_step[leaf][r_idx] = state[leaf].clone()
+                elem = {
+                    leaf: tile_args[f"tile.{leaf}"][:, r_idx] for leaf in ref_unmasked
+                }
+                if reverse:
+                    comb_args = {
+                        **{f"left.{leaf}": elem[leaf] for leaf in ref_unmasked},
+                        **{f"right.{leaf}": state[leaf] for leaf in ref_unmasked},
+                    }
+                else:
+                    comb_args = {
+                        **{f"left.{leaf}": state[leaf] for leaf in ref_unmasked},
+                        **{f"right.{leaf}": elem[leaf] for leaf in ref_unmasked},
+                    }
+                step_out = _execute_region(step_region, comb_args, axis_sizes=dict(sizes))
+                row_valid = mask[:, r_idx]
+                for leaf in ref_unmasked:
+                    updated = step_out[f"combined.{leaf}"]
+                    if use_mask:
+                        cond = row_valid.reshape(
+                            (b_ext,) + (1,) * (state[leaf].ndim - 1)
+                        )
+                        if state[leaf].dtype == torch.uint32:
+                            state[leaf] = torch.where(
+                                cond, updated.to(torch.int64), state[leaf].to(torch.int64)
+                            ).to(torch.uint32)
+                        else:
+                            state[leaf] = torch.where(cond, updated, state[leaf])
+                    else:
+                        state[leaf] = updated
+            for leaf in ref_unmasked:
+                ref_prefix = torch.stack(prefixes_by_step[leaf], dim=1)
+                torch.testing.assert_close(
+                    fold_out[f"scan_{tag}{mtag}_prefix.{leaf}"],
+                    ref_prefix,
+                    rtol=rtol,
+                    atol=atol,
+                )
+                torch.testing.assert_close(
+                    fold_out[f"scan_{tag}{mtag}_final.{leaf}"],
+                    state[leaf],
+                    rtol=rtol,
+                    atol=atol,
+                )
 
 
 def verify_algebra(

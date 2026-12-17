@@ -14,6 +14,7 @@ from cutilereduce.ir.core import (
     TensorNode,
     TensorProgram,
     TensorRegion,
+    resolve_axis_aliases,
 )
 from cutilereduce.ir.passes import program_to_region
 
@@ -244,6 +245,7 @@ def _emit_region(
     implementation = implementation or (realize_cpu_region(region) if fuse else None)
     fusion = implementation.fusion if implementation is not None else None
     active_region = fusion.region if fusion is not None else region
+    sizes = resolve_axis_aliases(active_region.axis_aliases, sizes)
     owned: set[int] = set()
     function = _cpp_name(name)
     argument_names = {node_id: _cpp_name(arg) for arg, node_id in active_region.arguments}
@@ -486,6 +488,8 @@ def _emit_region(
                     expression = f"at::reciprocal({expression})"
             case "cast":
                 expression = f"({inputs[0]}).to({_CPP_DTYPE[node.dtype]})"
+            case "rename_axis":
+                expression = inputs[0]
             case "where" | "mask_identity":
                 operands = [
                     _align(value, input_node.axes, node.axes)
@@ -557,7 +561,7 @@ def _emit_region(
                 )
         lines.append(f"  auto {variable} = {expression};")
         values[node.id] = variable
-        if node.op not in {"stop_gradient", "cast"}:
+        if node.op not in {"stop_gradient", "cast", "rename_axis"}:
             owned.add(node.id)
     results = ", ".join(values[node_id] for _, node_id in active_region.results)
     lines.append(f"  return {{{results}}};")

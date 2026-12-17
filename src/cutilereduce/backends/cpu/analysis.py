@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 
 from cutilereduce.core import symbolic as sym
-from cutilereduce.ir.core import TensorRegion
+from cutilereduce.ir.core import TensorRegion, resolve_axis_aliases
 from cutilereduce.ir.cost import (
     KernelCost, OperationCost, RegionCost, RegionRealizationCost,
     analyze_operation, elements,
@@ -22,8 +22,10 @@ def analyze_cpu_region(region: TensorRegion, extents=None, *, implementation=Non
     duplicated cheap producers. Fused row sums/dots are counted once. ATen fallback
     operations retain dense estimates; internal library packing is not inferred.
     """
-    sizes = {a: sym.Symbol(a) for a in region.axes}
-    sizes.update(extents or {})
+    alias_names = {alias for alias, _ in region.axis_aliases}
+    base_sizes = {a: sym.Symbol(a) for a in region.axes if a not in alias_names}
+    base_sizes.update(extents or {})
+    sizes = resolve_axis_aliases(region.axis_aliases, base_sizes)
     implementation = implementation or realize_cpu_region(region)
     if implementation.region is not region:
         raise ValueError("CPU realization belongs to another region")

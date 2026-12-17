@@ -409,3 +409,8 @@ class CuTileBackend:
         from .runtime_scan import compile_cutile_scan
 
         return compile_cutile_scan(program, dict(sizes), candidate)
+
+    def compile_scan_fold(self, program, sizes, candidate):
+        from .runtime_scan_fold import compile_cutile_scan_fold
+
+        return compile_cutile_scan_fold(program, dict(sizes), candidate)

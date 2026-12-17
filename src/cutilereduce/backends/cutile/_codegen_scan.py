@@ -10,7 +10,7 @@ from cutilereduce.ir.passes import realize_contraction_precision, specialize_ful
 from cutilereduce.planning.scan import ScanCandidate
 
 from ._codegen_common import _atomic_indices
-from .regions import _CT_DTYPE, _emit_region, _shape, _tuple
+from .regions import _CT_DTYPE, _emit_region, _shape, _tuple, _unique_axis_index_specs
 
 
 def _specialize_scan_region(
@@ -89,16 +89,14 @@ def _region_extra_call_args(
     """Emit axis_index / domain_valid setup lines and return their call args."""
     setup: list[str] = []
     call_args: list[str] = []
-    for node in region.nodes:
-        if node.op == "axis_index":
-            ax = node.attribute("axis")
-            if ax in tiles:
-                call_args.append(
-                    f"({coords[ax]} * {tiles[ax]} + "
-                    f"ct.arange({tiles[ax]}, dtype={_CT_DTYPE[node.dtype]}))"
-                )
-            else:
-                call_args.append(f"ct.arange({sizes[ax]}, dtype={_CT_DTYPE[node.dtype]})")
+    for ax, dtype, _ in _unique_axis_index_specs(region.nodes):
+        if ax in tiles:
+            call_args.append(
+                f"({coords[ax]} * {tiles[ax]} + "
+                f"ct.arange({tiles[ax]}, dtype={_CT_DTYPE[dtype]}))"
+            )
+        else:
+            call_args.append(f"ct.arange({sizes[ax]}, dtype={_CT_DTYPE[dtype]})")
     domain_nodes = [n for n in region.nodes if n.op == "domain_valid"]
     if domain_nodes:
         setup.extend(_emit_valid_lines(domain_nodes[0].axes, sizes, tiles, coords))

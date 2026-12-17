@@ -123,7 +123,9 @@ def apply_precision_policy(
         nodes.append(node)
     if not changed:
         return program
-    return TensorProgram(program.axes, tuple(nodes), program.outputs)
+    return TensorProgram(
+        program.axes, tuple(nodes), program.outputs, axis_aliases=program.axis_aliases
+    )
 
 
 __all__ = ["PrecisionPolicy", "apply_precision_policy"]

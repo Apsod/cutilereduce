@@ -15,6 +15,7 @@ from cutilereduce.ir.core import (
     TensorNode,
     TensorProgram,
     TensorRegion,
+    resolve_axis_aliases,
 )
 from cutilereduce.ir.facts import InnerAxisPlan, InnerOutputGroup, InnerReductionSite
 from cutilereduce.ir.passes import program_to_region
@@ -30,6 +31,34 @@ _CT_DTYPE = {
     "float32": "ct.float32",
     "float64": "ct.float64",
 }
+
+
+def _unique_axis_index_specs(
+    nodes: tuple[TensorNode, ...],
+) -> tuple[tuple[str, str, str], ...]:
+    """Return deduplicated ``(axis, dtype, param_name)`` specs for ``axis_index`` nodes."""
+    dtypes_by_axis: dict[str, set[str]] = {}
+    ordered_pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for node in nodes:
+        if node.op != "axis_index":
+            continue
+        axis = str(node.attribute("axis"))
+        pair = (axis, node.dtype)
+        dtypes_by_axis.setdefault(axis, set()).add(node.dtype)
+        if pair not in seen:
+            seen.add(pair)
+            ordered_pairs.append(pair)
+    return tuple(
+        (
+            axis,
+            dtype,
+            f"axis_index_{axis}"
+            if len(dtypes_by_axis[axis]) == 1
+            else f"axis_index_{axis}_{dtype}",
+        )
+        for axis, dtype in ordered_pairs
+    )
 
 
 def _product(values: tuple[int, ...]) -> int:
@@ -105,9 +134,10 @@ def _contract(
     precision = _attribute(node, "precision")
     if precision is not None and not isinstance(precision, ContractionPrecision):
         raise TypeError("contract node has invalid precision metadata")
-    if not partition.lhs_free and not partition.rhs_free:
-        # Non-MMA dot / batched_dot (m == 1, n == 1): lower via aligned
-        # elementwise multiply + ct.sum instead of an illegal 1x1 ct.mma.
+    local_k = _product(_shape(partition.reduce, sizes, tiles))
+    if (not partition.lhs_free and not partition.rhs_free) or local_k == 1:
+        # Non-MMA dot / batched_dot (m == 1, n == 1) or unit reduction (k == 1):
+        # lower via aligned elementwise multiply + ct.sum instead of an illegal ct.mma.
         lhs_expr = inputs[0]
         rhs_expr = inputs[1]
         if precision is not None and precision.operand_dtype is not None:
@@ -355,6 +385,7 @@ def _lift_region_with_axis(
         nodes=tuple(new_nodes),
         arguments=child.arguments,
         results=child.results,
+        axis_aliases=child.axis_aliases,
     )
 
 
@@ -370,6 +401,8 @@ def _emit_region(
     outer_coord_axes: tuple[str, ...] = (),
     extra_return_ids: tuple[int, ...] = (),
 ) -> str:
+    sizes = resolve_axis_aliases(region.axis_aliases, sizes)
+    tiles = resolve_axis_aliases(region.axis_aliases, tiles)
     nested_names: dict[Any, str] = {}
     nested_helpers: list[str] = []
 
@@ -555,6 +588,8 @@ def _emit_node_expr(
             return f"1 / ({expr})" if exponent < 0 else expr
         case "cast":
             return f"({inputs[0]}).astype({_CT_DTYPE[node.dtype]})"
+        case "rename_axis":
+            return inputs[0]
         case "where" | "mask_identity":
             aligned = [
                 _aligned(value, source.axes, node.axes, sizes, tiles)
@@ -820,10 +855,16 @@ def _emit_region_body(
     outer_coord_axes: tuple[str, ...] = (),
     extra_return_ids: tuple[int, ...] = (),
 ) -> str:
+    sizes = resolve_axis_aliases(region.axis_aliases, sizes)
+    tiles = resolve_axis_aliases(region.axis_aliases, tiles)
     argument_names = {
         node_id: argument.replace(".", "_") for argument, node_id in region.arguments
     }
     index_nodes = tuple(node for node in region.nodes if node.op == "axis_index")
+    index_specs = _unique_axis_index_specs(index_nodes)
+    index_param_by_key = {
+        (axis, dtype): pname for axis, dtype, pname in index_specs
+    }
     domain_nodes = tuple(node for node in region.nodes if node.op == "domain_valid")
     active_results = (
         inner_plan.phase1_results if inner_plan is not None else region.results
@@ -864,7 +905,7 @@ def _emit_region_body(
     parameters = ", ".join(
         (
             *argument_names.values(),
-            *(f"axis_index_{node.attribute('axis')}" for node in index_nodes),
+            *(pname for _, _, pname in index_specs),
             *(("domain_valid",) if domain_nodes else ()),
             *acc_param_list,
             *(f"coord_{a}" for a in outer_coord_axes),
@@ -874,7 +915,8 @@ def _emit_region_body(
     values: dict[int, str] = dict(argument_names)
     cast_cache: dict[tuple[str, str], str] = {}
     values.update(
-        (node.id, f"axis_index_{node.attribute('axis')}") for node in index_nodes
+        (node.id, index_param_by_key[(str(node.attribute("axis")), node.dtype)])
+        for node in index_nodes
     )
     values.update((node.id, "domain_valid") for node in domain_nodes)
     reduction_sites = (
@@ -1288,7 +1330,15 @@ def _emit_phase2_group(
             else n
             for n in region.nodes
         )
-        region = TensorRegion(region.axes, nodes, region.arguments, region.results)
+        region = TensorRegion(
+            region.axes,
+            nodes,
+            region.arguments,
+            region.results,
+            axis_aliases=region.axis_aliases,
+        )
+    sizes = resolve_axis_aliases(region.axis_aliases, sizes)
+    tiles = resolve_axis_aliases(region.axis_aliases, tiles)
     argument_names = {
         node_id: argument.replace(".", "_") for argument, node_id in region.arguments
     }
@@ -1354,10 +1404,16 @@ def _emit_phase2_group(
         pname = argument_names[aid]
         values[aid] = pname
         param_names.append(pname)
-    for inode in index_nodes:
-        pname = f"axis_index_{inode.attribute('axis')}"
-        values[inode.id] = pname
+    index_specs = _unique_axis_index_specs(index_nodes)
+    index_param_by_key = {
+        (axis, dtype): pname for axis, dtype, pname in index_specs
+    }
+    for _, _, pname in index_specs:
         param_names.append(pname)
+    for inode in index_nodes:
+        values[inode.id] = index_param_by_key[
+            (str(inode.attribute("axis")), inode.dtype)
+        ]
     if uses_domain_valid:
         for node in region.nodes:
             if node.op == "domain_valid":
@@ -1396,10 +1452,19 @@ def _emit_phase2_group(
         for _, node_id in group.results
     )
     lines.append(f"    return {_tuple(results)}")
+    seen_idx_keys: set[tuple[str, str]] = set()
+    dedup_index_nodes = tuple(
+        inode
+        for inode in index_nodes
+        if not (
+            (key := (str(inode.attribute("axis")), inode.dtype)) in seen_idx_keys
+            or seen_idx_keys.add(key)
+        )
+    )
     return (
         "\n".join(lines),
         frontier_ids,
         untiled_arg_ids,
-        index_nodes,
+        dedup_index_nodes,
         uses_domain_valid,
     )

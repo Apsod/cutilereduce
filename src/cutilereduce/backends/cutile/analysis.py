@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from cutilereduce.core import symbolic as sym
-from cutilereduce.ir.core import TensorRegion
+from cutilereduce.ir.core import TensorRegion, resolve_axis_aliases
 from cutilereduce.ir.cost import (
     KernelCost,
     OperationCost,
@@ -28,8 +28,10 @@ def analyze_cutile_region(region: TensorRegion, extents=None) -> RegionCost:
     """Attach CuTile MMA contraction geometry to a target-neutral RegionCost."""
     base = analyze_region(region, extents)
     facts = analyze_region_facts(region)
-    sizes = {axis: sym.Symbol(axis) for axis in region.axes}
-    sizes.update(extents or {})
+    alias_names = {alias for alias, _ in region.axis_aliases}
+    base_sizes = {axis: sym.Symbol(axis) for axis in region.axes if axis not in alias_names}
+    base_sizes.update(extents or {})
+    sizes = resolve_axis_aliases(region.axis_aliases, base_sizes)
     kernels: list[KernelCost] = []
     for contraction in facts.contractions:
         if not contraction.axes.lhs_free and not contraction.axes.rhs_free:

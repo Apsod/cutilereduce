@@ -5,8 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 from .compiler.scan import ScanOperator
+from .compiler.scan_fold import ScanFoldOperator
 from .planning.driver import analyze as _analyze_fold, compile_report, tune_report
 from .planning.scan import analyze_scan, compile_scan, tune_scan
+from .planning.scan_fold import (
+    analyze_scan_fold,
+    compile_scan_fold,
+    tune_scan_fold,
+)
 
 
 def analyze(
@@ -20,6 +26,15 @@ def analyze(
 ):
     if isinstance(operator, ScanOperator):
         return analyze_scan(
+            operator,
+            sizes,
+            backend=backend,
+            hardware=hardware,
+            backward=backward,
+            **kwargs,
+        )
+    if isinstance(operator, ScanFoldOperator):
+        return analyze_scan_fold(
             operator,
             sizes,
             backend=backend,
@@ -52,6 +67,18 @@ def compile(
     """Analytically select and compile without running a benchmark."""
     if isinstance(operator, ScanOperator):
         return compile_scan(
+            operator,
+            sizes,
+            backend=backend,
+            hardware=hardware,
+            backward=backward,
+            candidate=candidate,
+            max_candidates=max_candidates,
+            parameter_domains=parameter_domains,
+            precision=precision,
+        )
+    if isinstance(operator, ScanFoldOperator):
+        return compile_scan_fold(
             operator,
             sizes,
             backend=backend,
@@ -103,6 +130,25 @@ def tune(
     """Analytical pruning/top-k followed by validation and empirical selection."""
     if isinstance(operator, ScanOperator):
         return tune_scan(
+            operator,
+            sizes,
+            inputs,
+            backend=backend,
+            hardware=hardware,
+            reference=reference,
+            backward=backward,
+            candidate_count=candidate_count,
+            max_candidates=max_candidates,
+            parameter_domains=parameter_domains,
+            candidates=candidates,
+            warmup=warmup,
+            iterations=iterations,
+            rtol=rtol,
+            atol=atol,
+            precision=precision,
+        )
+    if isinstance(operator, ScanFoldOperator):
+        return tune_scan_fold(
             operator,
             sizes,
             inputs,
