@@ -21,11 +21,18 @@ from .codegen import emit_cutile_source, emit_cutile_backward_source
 
 
 def _load_source(source, directory, suffix):
+    import linecache
+
     name = "cutilereduce_tuned_" + hashlib.sha256(source.encode()).hexdigest()[:20] + suffix
-    if name in sys.modules:
-        return sys.modules[name]
+    existing = sys.modules.get(name)
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file is not None and Path(existing_file).exists():
+            return existing
+        sys.modules.pop(name, None)
     path = Path(directory) / f"{name}.py"
     path.write_text(source)
+    linecache.checkcache(str(path))
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load generated source {path}")

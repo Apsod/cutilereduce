@@ -359,9 +359,10 @@ class Monoid[ValueT](PartialSemigroup[ValueT]):
         *,
         scan_axis: str,
         initial: ValueT,
+        reverse: bool = False,
     ) -> ScanResult[ValueT] | None:
         """Optionally emit an optimized exclusive scan and final carrier."""
-        del values, scan_axis, initial
+        del values, scan_axis, initial, reverse
         return None
 
 

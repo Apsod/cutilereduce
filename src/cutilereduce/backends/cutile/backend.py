@@ -386,3 +386,26 @@ class CuTileBackend:
         from cutilereduce.planning.stages import stage_candidates
 
         return stage_candidates(problem, parameter_domains)
+
+    def scan_analytical_target(self, hardware):
+        from dataclasses import asdict, replace
+        from .analysis import cutile_analytical_target
+
+        if hardware.device_count != 1:
+            raise NotImplementedError(
+                "distributed GPU execution is not implemented"
+            )
+        return (
+            cutile_analytical_target(hardware)
+            if self.analytical_target is None
+            else replace(
+                self.analytical_target,
+                hardware_identity=asdict(hardware),
+                workers=hardware.multiprocessor_count,
+            )
+        )
+
+    def compile_scan(self, program, sizes, candidate):
+        from .runtime_scan import compile_cutile_scan
+
+        return compile_cutile_scan(program, dict(sizes), candidate)

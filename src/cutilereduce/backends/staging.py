@@ -58,22 +58,44 @@ class StageFixture:
 
     def context(self, stage):
         import torch
+        from cutilereduce.planning.stages import ExecutionRepresentation
 
         program = self.prepared.program
         sizes = dict(self.prepared.sizes)
-        partitions = (
-            dict(stage.representative.parameters).get("partition_count", 1)
-            if program.requires_prefix
-            else 1
+        exec_artifact = next(
+            (a for a in (*stage.requires, *stage.produces) if a.name == "execution"),
+            None,
         )
-        if partitions in self.contexts:
-            return self.contexts[partitions]
+        exec_repr = (
+            exec_artifact.representation
+            if exec_artifact is not None
+            and isinstance(exec_artifact.representation, ExecutionRepresentation)
+            else None
+        )
+        layout = exec_repr.carrier[0] if exec_repr is not None else ""
+        if program.requires_prefix:
+            axis = program.spec.fold_axes[0]
+            partitions = (
+                exec_repr.checkpoint_partitions
+                if exec_repr is not None and exec_repr.checkpoint_partitions is not None
+                else dict(stage.representative.parameters).get("partition_count", 1)
+            )
+            if exec_repr is not None and exec_repr.checkpoint_boundaries is not None:
+                boundaries = exec_repr.checkpoint_boundaries
+            else:
+                grain = (sizes[axis] + partitions - 1) // partitions
+                boundaries = tuple(min(sizes[axis], i * grain) for i in range(partitions))
+            cache_key = (layout, boundaries)
+        else:
+            boundaries = ()
+            cache_key = (layout, None)
+        if cache_key in self.contexts:
+            return self.contexts[cache_key]
         values = dict(zip(program.spec.inputs, self.inputs, strict=True))
         with torch.no_grad():
             execution = _execute_region(program.map_fold, values, axis_sizes=sizes)
             if program.requires_prefix:
                 axis = program.spec.fold_axes[0]
-                grain = (sizes[axis] + partitions - 1) // partitions
                 identity = _execute_region(
                     program.execution_identity,
                     {"_device": self.inputs[0]},
@@ -89,16 +111,25 @@ class StageFixture:
                     .clone()
                     for name in execution
                 }
-                for i, start in enumerate(range(0, sizes[axis], grain)):
+                stacked_checkpoints: dict[str, list[Any]] = {
+                    name: [] for name in execution
+                }
+                for i, start in enumerate(boundaries):
+                    end = (
+                        boundaries[i + 1]
+                        if i + 1 < len(boundaries)
+                        else sizes[axis]
+                    )
                     for name, tensor in state.items():
-                        execution[
-                            f"prefix_execution.{i}.{name.removeprefix('execution.')}"
-                        ] = tensor
+                        stacked_checkpoints[name].append(tensor.clone())
+                    span_len = end - start
+                    if span_len <= 0:
+                        continue
                     sliced = {
                         n: x.narrow(
                             spec.axes.index(axis),
                             start,
-                            min(grain, sizes[axis] - start),
+                            span_len,
                         ).contiguous()
                         if axis in spec.axes
                         else x
@@ -106,13 +137,28 @@ class StageFixture:
                             program.spec.inputs.items(), self.inputs, strict=True
                         )
                     }
-                    part = _execute_region(program.map_fold, sliced)
+                    part = _execute_region(
+                        program.map_fold,
+                        sliced,
+                        axis_sizes=sizes | {axis: span_len},
+                    )
                     combine = {
                         f"{side}.{n.removeprefix('execution.')}": t
                         for side, source in (("left", state), ("right", part))
                         for n, t in source.items()
                     }
-                    state = _execute_region(program.execution_combine, combine)
+                    state = _execute_region(
+                        program.execution_combine, combine, axis_sizes=sizes
+                    )
+                if layout.startswith("gpu-"):
+                    for name, slices in stacked_checkpoints.items():
+                        execution[f"checkpoint_{name}"] = torch.stack(slices, dim=0)
+                else:
+                    for i in range(len(boundaries)):
+                        for name, slices in stacked_checkpoints.items():
+                            execution[
+                                f"prefix_execution.{i}.{name.removeprefix('execution.')}"
+                            ] = slices[i]
             accumulator = {}
             if program.embed_output_vjp is not None:
                 arguments = (
@@ -146,7 +192,7 @@ class StageFixture:
             "accumulator": accumulator,
             "gradients": tuple(self.gradients),
         }
-        self.contexts[partitions] = result
+        self.contexts[cache_key] = result
         return result
 
     def validate(self, executable):

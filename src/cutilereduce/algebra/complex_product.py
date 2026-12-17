@@ -220,14 +220,19 @@ class LogPolarExecutionMonoid(Monoid[LogPolarExecutionState]):
         *,
         scan_axis: str,
         initial: LogPolarExecutionState,
+        reverse: bool = False,
     ) -> ScanResult[LogPolarExecutionState]:
         self.validate(values, label="log-polar execution scan values")
         self.validate(initial, label="log-polar execution scan initial")
         prefixes = LogPolarExecutionState(
             log_mag=initial.log_mag
-            + scan_sum(values.log_mag, over=scan_axis, exclusive=True),
+            + scan_sum(
+                values.log_mag, over=scan_axis, exclusive=True, reverse=reverse
+            ),
             angle=initial.angle
-            + scan_sum(values.angle, over=scan_axis, exclusive=True),
+            + scan_sum(
+                values.angle, over=scan_axis, exclusive=True, reverse=reverse
+            ),
         )
         final = LogPolarExecutionState(
             log_mag=initial.log_mag + reduce_sum(values.log_mag, (scan_axis,)),
@@ -260,6 +265,32 @@ class LogPolarAccumulatorMonoid(Monoid[LogPolarValue]):
             log_mag=left.log_mag + right.log_mag,
             angle=left.angle + right.angle,
         )
+
+    def lower_scan(
+        self,
+        values: LogPolarValue,
+        *,
+        scan_axis: str,
+        initial: LogPolarValue,
+        reverse: bool = False,
+    ) -> ScanResult[LogPolarValue]:
+        self.validate(values, label="log-polar accumulator scan values")
+        self.validate(initial, label="log-polar accumulator scan initial")
+        prefixes = LogPolarValue(
+            log_mag=initial.log_mag
+            + scan_sum(
+                values.log_mag, over=scan_axis, exclusive=True, reverse=reverse
+            ),
+            angle=initial.angle
+            + scan_sum(
+                values.angle, over=scan_axis, exclusive=True, reverse=reverse
+            ),
+        )
+        final = LogPolarValue(
+            log_mag=initial.log_mag + reduce_sum(values.log_mag, (scan_axis,)),
+            angle=initial.angle + reduce_sum(values.angle, (scan_axis,)),
+        )
+        return ScanResult(prefixes=prefixes, final=final)
 
 
 class LogPolarComplexProduct(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import itertools
 from typing import Any
 
@@ -372,23 +373,32 @@ def _execute_region(
                 if len(over_axes) != 1:
                     raise ValueError("associative scan requires one axis")
                 scan_axis = over_axes[0]
+                reverse = bool(attrs.get("reverse", False))
+                extent = axis_extent(scan_axis)
+                steps = range(extent - 1, -1, -1) if reverse else range(extent)
                 prefixes_per_step = []
-                for step in range(axis_extent(scan_axis)):
+                for step in steps:
                     prefixes_per_step.append(state[target_leaf])
                     step_args = {}
                     for i, lname in enumerate(leaf_names):
-                        step_args[f"left.{lname}"] = state[lname]
                         slicer = tuple(
                             step if a == scan_axis else slice(None)
                             for a in val_nodes[i].axes
                         )
-                        step_args[f"right.{lname}"] = val_tensors[i][slicer]
+                        if reverse:
+                            step_args[f"left.{lname}"] = val_tensors[i][slicer]
+                            step_args[f"right.{lname}"] = state[lname]
+                        else:
+                            step_args[f"left.{lname}"] = state[lname]
+                            step_args[f"right.{lname}"] = val_tensors[i][slicer]
                     state = _execute_region(
                         combine_region, step_args, axis_sizes=axis_sizes
                     )
                 if node.op == "associative_scan_final":
                     value = state[target_leaf]
                 else:
+                    if reverse:
+                        prefixes_per_step.reverse()
                     target_idx = leaf_names.index(target_leaf)
                     scan_dim = val_nodes[target_idx].axes.index(scan_axis)
                     value = torch.stack(prefixes_per_step, dim=scan_dim)
@@ -1368,4 +1378,249 @@ def _execute_primitive_stages(
 
     if not outputs and carrier:
         outputs = dict(carrier)
+    return outputs, gradients
+
+
+def execute_scan_program(
+    program: Any,
+    sizes: Mapping[str, int],
+    inputs: Mapping[str, Any],
+    cotangents: Mapping[str, Any] | None = None,
+    *,
+    chunk_size: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Reference CPU executor for a ``ScanProgram`` (single-chunk or chunked).
+
+    When ``chunk_size`` is smaller than ``sizes[scan_axis]``, executes the exact
+    3+3-stage chunk-checkpointed protocol (including ragged tail padding and
+    ``domain_valid`` masking) mirroring the GPU schedule.
+    """
+    import math
+    import torch
+
+    spec = program.spec
+    scan_axis = spec.scan_axis
+    r_extent = int(sizes[scan_axis])
+    tile_r = r_extent if chunk_size is None else int(chunk_size)
+    if tile_r <= 0:
+        raise ValueError("chunk_size must be positive")
+    chunk_count = math.ceil(r_extent / tile_r)
+    batch_axes = spec.batch_axes
+    size_map = dict(sizes)
+    dtypes = {
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+        "float64": torch.float64,
+        "int32": torch.int32,
+        "int64": torch.int64,
+        "uint32": torch.uint32,
+        "bool": torch.bool,
+    }
+
+    def _pad_chunk(tensor: Any, axes: tuple[str, ...], start: int, length: int) -> Any:
+        if scan_axis not in axes:
+            return tensor
+        dim = axes.index(scan_axis)
+        end = min(r_extent, start + length)
+        valid_len = end - start
+        sl = [slice(None)] * tensor.ndim
+        sl[dim] = slice(start, end)
+        part = tensor[tuple(sl)]
+        if valid_len == length:
+            return part
+        pad_shape = list(part.shape)
+        pad_shape[dim] = length - valid_len
+        zeros = torch.zeros(pad_shape, dtype=part.dtype, device=part.device)
+        return torch.cat([part, zeros], dim=dim)
+
+    def _expand_identity(region: Any, result_prefix: str) -> dict[str, Any]:
+        raw = _execute_region(region, {}, axis_sizes=size_map)
+        out: dict[str, Any] = {}
+        for res_name, node_id in region.results:
+            leaf = res_name.removeprefix(f"{result_prefix}.")
+            inner_axes = region.nodes[node_id].axes
+            target_axes = (*batch_axes, *inner_axes)
+            target_shape = tuple(size_map[a] for a in target_axes)
+            val = raw[res_name]
+            out[leaf] = val.reshape(
+                (1,) * (len(target_shape) - val.ndim) + tuple(val.shape)
+            ).expand(target_shape).clone()
+        return out
+
+    def _chunk_valid(start: int, length: int) -> Any:
+        coords = torch.arange(start, start + length) < r_extent
+        shape = (1,) * len(batch_axes) + (length,)
+        target = tuple(size_map[a] for a in batch_axes) + (length,)
+        return coords.reshape(shape).expand(target).clone()
+
+    # 1. Forward: compute chunk-boundary checkpoints (E)
+    checkpoints_e: list[dict[str, Any]] = []
+    if chunk_count == 1:
+        checkpoints_e.append(_expand_identity(program.execution_identity, "execution"))
+    else:
+        partials_e: list[dict[str, Any]] = []
+        for c in range(chunk_count):
+            start = c * tile_r
+            step_sizes = {**size_map, scan_axis: tile_r}
+            args = {
+                name: _pad_chunk(inputs[name], spec.inputs[name].axes, start, tile_r)
+                for name in spec.inputs
+            }
+            res = _execute_region(
+                program.map_fold,
+                args,
+                axis_sizes=step_sizes,
+                domain_valid=_chunk_valid(start, tile_r),
+            )
+            partials_e.append(
+                {k.removeprefix("execution."): v for k, v in res.items()}
+            )
+        running = _expand_identity(program.execution_identity, "execution")
+        for c in range(chunk_count):
+            checkpoints_e.append(dict(running))
+            comb_args = {
+                **{f"left.{k}": v for k, v in running.items()},
+                **{f"right.{k}": v for k, v in partials_e[c].items()},
+            }
+            comb_res = _execute_region(
+                program.execution_combine, comb_args, axis_sizes=size_map
+            )
+            running = {k.removeprefix("execution."): v for k, v in comb_res.items()}
+
+    # 2. Forward: chunk-local map_scan_project -> outputs
+    outputs: dict[str, Any] = {}
+    out_axes_map = {
+        name: program.map_scan_project.nodes[nid].axes
+        for name, nid in program.map_scan_project.results
+    }
+    for name, nid in program.map_scan_project.results:
+        node = program.map_scan_project.nodes[nid]
+        outputs[name] = torch.empty(
+            tuple(size_map[a] for a in node.axes), dtype=dtypes[node.dtype]
+        )
+    for c in range(chunk_count):
+        start = c * tile_r
+        end = min(r_extent, start + tile_r)
+        valid_len = end - start
+        step_sizes = {**size_map, scan_axis: tile_r}
+        args = {
+            **{
+                name: _pad_chunk(inputs[name], spec.inputs[name].axes, start, tile_r)
+                for name in spec.inputs
+            },
+            **{f"prefix.{k}": v for k, v in checkpoints_e[c].items()},
+        }
+        res = _execute_region(
+            program.map_scan_project,
+            args,
+            axis_sizes=step_sizes,
+            domain_valid=_chunk_valid(start, tile_r),
+        )
+        for name, val in res.items():
+            axes = out_axes_map[name]
+            dim = axes.index(scan_axis)
+            dst_sl = [slice(None)] * val.ndim
+            dst_sl[dim] = slice(start, end)
+            src_sl = [slice(None)] * val.ndim
+            src_sl[dim] = slice(0, valid_len)
+            outputs[name][tuple(dst_sl)] = val[tuple(src_sl)]
+
+    if cotangents is None:
+        return outputs, {}
+
+    if program.finalize_scan_vjp is None or program.embed_scan_fold is None:
+        raise ValueError("ScanProgram was lowered without backward regions")
+
+    # 3. Backward: compute chunk-boundary suffix accumulators (A)
+    checkpoints_a: list[dict[str, Any]] = [{} for _ in range(chunk_count)]
+    if chunk_count == 1:
+        checkpoints_a[0] = _expand_identity(program.accumulator_identity, "accumulator")
+    else:
+        partials_a: list[dict[str, Any]] = []
+        for c in range(chunk_count):
+            start = c * tile_r
+            step_sizes = {**size_map, scan_axis: tile_r}
+            args = {
+                **{
+                    name: _pad_chunk(inputs[name], spec.inputs[name].axes, start, tile_r)
+                    for name in spec.inputs
+                },
+                **{f"prefix.{k}": v for k, v in checkpoints_e[c].items()},
+                **{
+                    f"grad_output.{name}": _pad_chunk(
+                        cotangents[name], out_axes_map[name], start, tile_r
+                    )
+                    for name in outputs
+                },
+            }
+            res = _execute_region(
+                program.embed_scan_fold,
+                args,
+                axis_sizes=step_sizes,
+                domain_valid=_chunk_valid(start, tile_r),
+            )
+            partials_a.append(
+                {k.removeprefix("accumulator."): v for k, v in res.items()}
+            )
+        running_a = _expand_identity(program.accumulator_identity, "accumulator")
+        for c in range(chunk_count - 1, -1, -1):
+            checkpoints_a[c] = dict(running_a)
+            comb_args = {
+                **{f"left.{k}": v for k, v in partials_a[c].items()},
+                **{f"right.{k}": v for k, v in running_a.items()},
+            }
+            comb_res = _execute_region(
+                program.accumulator_combine, comb_args, axis_sizes=size_map
+            )
+            running_a = {
+                k.removeprefix("accumulator."): v for k, v in comb_res.items()
+            }
+
+    # 4. Backward: chunk-local finalize_scan_vjp -> grad_inputs
+    gradients: dict[str, Any] = {
+        name: torch.zeros(
+            tuple(size_map[a] for a in in_spec.axes), dtype=dtypes[in_spec.dtype]
+        )
+        for name, in_spec in spec.inputs.items()
+        if in_spec.differentiable
+    }
+    for c in range(chunk_count):
+        start = c * tile_r
+        end = min(r_extent, start + tile_r)
+        valid_len = end - start
+        step_sizes = {**size_map, scan_axis: tile_r}
+        args = {
+            **{
+                name: _pad_chunk(inputs[name], spec.inputs[name].axes, start, tile_r)
+                for name in spec.inputs
+            },
+            **{f"prefix.{k}": v for k, v in checkpoints_e[c].items()},
+            **{f"suffix_acc.{k}": v for k, v in checkpoints_a[c].items()},
+            **{
+                f"grad_output.{name}": _pad_chunk(
+                    cotangents[name], out_axes_map[name], start, tile_r
+                )
+                for name in outputs
+            },
+        }
+        res = _execute_region(
+            program.finalize_scan_vjp,
+            args,
+            axis_sizes=step_sizes,
+            domain_valid=_chunk_valid(start, tile_r),
+        )
+        for res_name, val in res.items():
+            in_name = res_name.removeprefix("partial_grad_input.")
+            in_axes = spec.inputs[in_name].axes
+            if scan_axis in in_axes:
+                dim = in_axes.index(scan_axis)
+                dst_sl = [slice(None)] * val.ndim
+                dst_sl[dim] = slice(start, end)
+                src_sl = [slice(None)] * val.ndim
+                src_sl[dim] = slice(0, valid_len)
+                gradients[in_name][tuple(dst_sl)] = val[tuple(src_sl)]
+            else:
+                gradients[in_name] = gradients[in_name] + val
+
     return outputs, gradients

@@ -170,9 +170,15 @@ def lower_scan[ValueT](
     *,
     scan_axis: str,
     initial: ValueT,
+    reverse: bool = False,
+    domain_valid: TensorValue | None = None,
 ) -> ScanResult[ValueT]:
     with trace_scope(ctx):
-        specialized = monoid.lower_scan(values, scan_axis=scan_axis, initial=initial)
+        if domain_valid is not None:
+            values = _mask_domain_identity(ctx, monoid, values, domain_valid)
+        specialized = monoid.lower_scan(
+            values, scan_axis=scan_axis, initial=initial, reverse=reverse
+        )
         if specialized is not None:
             return specialized
         monoid.validate(values, label="generic scan values")
@@ -191,6 +197,7 @@ def lower_scan[ValueT](
                 region=region,
                 result_path=path,
                 over=(scan_axis,),
+                reverse=reverse,
             )
             final_leaves[path] = ctx.associative_result(
                 "associative_scan_final",
@@ -200,6 +207,7 @@ def lower_scan[ValueT](
                 region=region,
                 result_path=path,
                 over=(scan_axis,),
+                reverse=reverse,
             )
         return ScanResult(
             prefixes=cast(ValueT, _replace_leaves(values, prefix_leaves)),
@@ -207,4 +215,37 @@ def lower_scan[ValueT](
         )
 
 
-__all__ = ["lower_fold", "lower_fold_accumulate", "lower_scan"]
+def lower_inclusive_scan[ValueT](
+    ctx: TensorBuilder,
+    monoid: Monoid[ValueT],
+    values: ValueT,
+    *,
+    scan_axis: str,
+    initial: ValueT,
+    reverse: bool = False,
+    domain_valid: TensorValue | None = None,
+) -> tuple[ValueT, ValueT, ValueT]:
+    """Return ``(exclusive_prefixes, inclusive_states, final)`` for a scan."""
+    with trace_scope(ctx):
+        masked_values = (
+            _mask_domain_identity(ctx, monoid, values, domain_valid)
+            if domain_valid is not None
+            else values
+        )
+        scan = lower_scan(
+            ctx,
+            monoid,
+            masked_values,
+            scan_axis=scan_axis,
+            initial=initial,
+            reverse=reverse,
+        )
+        inclusive = (
+            monoid.combine(masked_values, scan.prefixes)
+            if reverse
+            else monoid.combine(scan.prefixes, masked_values)
+        )
+        return scan.prefixes, inclusive, scan.final
+
+
+__all__ = ["lower_fold", "lower_fold_accumulate", "lower_inclusive_scan", "lower_scan"]

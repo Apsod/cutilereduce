@@ -87,7 +87,7 @@ class FoldStage:
 
 @dataclass(frozen=True)
 class ScanStage:
-    """Exclusive prefix scan + final carrier reduction across partial carriers."""
+    """Exclusive prefix/suffix scan across materialized partial carriers."""
 
     name: str
     region: str
@@ -96,6 +96,7 @@ class ScanStage:
     partitions: Any
     save_checkpoints: bool = True
     direction: str = "forward"
+    reverse: bool = False
 
     def __post_init__(self) -> None:
         _positive(self.partitions, "scan stage partitions")

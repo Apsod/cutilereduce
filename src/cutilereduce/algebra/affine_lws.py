@@ -18,7 +18,7 @@ from .lws import (
     LogWeightedMonoid,
     LogWeightedSum,
 )
-from .product import ProductSemigroup
+from .product import ProductMonoid
 from .semidirect import SemidirectProductAlgebra, SemidirectProductMonoid
 from ..ir import (
     TensorValue,
@@ -168,7 +168,7 @@ class AffineLWS(SemidirectProductAlgebra):
         self.execution = AffineLWSExecutionMonoid(resolved_axes, dtype)
         scalar = TensorField(dtype=dtype)
         vector = TensorField(resolved_axes, dtype)
-        self.accumulator = ProductSemigroup(
+        self.accumulator = ProductMonoid(
             {
                 "acting": AddMonoid(dtype=dtype),
                 "payload": LogWeightedMonoid(

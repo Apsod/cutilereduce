@@ -20,6 +20,7 @@ from .tuning import program_fingerprint, target_fingerprint
 class ExecutionRepresentation:
     carrier: tuple
     checkpoint_partitions: int | None = None
+    checkpoint_boundaries: tuple[int, ...] | None = None
 
     @property
     def requires_checkpoints(self) -> bool:
@@ -198,19 +199,42 @@ def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
     # checkpoint layout cannot unnecessarily multiply embed implementations.
     carrier_repr = (layout, signature(program.map_fold))
     carrier = Artifact("carrier", carrier_repr)
-    execution = Artifact(
-        "execution",
-        ExecutionRepresentation(
-            carrier_repr,
-            p["partition_count"] if program.requires_prefix else None,
-        ),
-    )
+    if program.requires_prefix:
+        from .ssa import AxisPartition
+
+        fold_axis = program.spec.fold_axes[0]
+        fold_extent = sizes[fold_axis]
+        part_count = p["partition_count"]
+        if prepared.analytical_target.power_of_two_tiles:
+            fwd_bounds = AxisPartition(
+                fold_axis, fold_extent, p[f"tile.{fold_axis}"], part_count
+            ).checkpoint_boundaries
+            bwd_bounds = AxisPartition(
+                fold_axis, fold_extent, p[f"backward_tile.{fold_axis}"], part_count
+            ).checkpoint_boundaries
+        else:
+            grain = (fold_extent + part_count - 1) // part_count
+            fwd_bounds = tuple(
+                min(fold_extent, i * grain) for i in range(part_count)
+            )
+            bwd_bounds = fwd_bounds
+        fwd_execution = Artifact(
+            "execution",
+            ExecutionRepresentation(carrier_repr, part_count, fwd_bounds),
+        )
+        bwd_execution = Artifact(
+            "execution",
+            ExecutionRepresentation(carrier_repr, part_count, bwd_bounds),
+        )
+    else:
+        fwd_execution = Artifact("execution", ExecutionRepresentation(carrier_repr, None))
+        bwd_execution = fwd_execution
     forward = Stage(
         forward.slot,
         forward.direction,
         forward.identity,
         forward.requires,
-        (outputs, carrier, execution),
+        (outputs, carrier, fwd_execution),
         forward.parameters,
         candidate,
     )
@@ -267,7 +291,7 @@ def standard_plan(prepared, candidate, *, namespace_key, embed_tiled, layout):
         "finalize",
         "backward",
         finalize_identity,
-        (inputs, execution, accumulator, cotangents),
+        (inputs, bwd_execution, accumulator, cotangents),
         (gradients,),
         final_params,
         candidate,
@@ -355,9 +379,17 @@ def stage_candidates(problem, parameter_domains=None):
                 c.family, tuple(sorted(baseline.items())), True, loop
             )
     for a in fwd_axes:
-        backward_domains[f"tile.{a}"] = (
-            (max(tile_domains[a]),) if tile_domains[a] else full[f"tile.{a}"]
-        )
+        if problem.program.requires_prefix and a == problem.program.spec.fold_axes[0]:
+            # Keep all legal forward fold tiles in backward_domains for prefix
+            # schedules so each checkpoint boundary family gets matching backward
+            # tile candidates (including decoupled backward_tile.r != tile.r).
+            backward_domains[f"tile.{a}"] = (
+                tuple(sorted(tile_domains[a])) if tile_domains[a] else full[f"tile.{a}"]
+            )
+        else:
+            backward_domains[f"tile.{a}"] = (
+                (max(tile_domains[a]),) if tile_domains[a] else full[f"tile.{a}"]
+            )
         if a in axes or a in bwd_inner:
             backward_domains.setdefault(
                 f"backward_tile.{a}",

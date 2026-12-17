@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 from .algebra import (
     AlgebraStructure,
@@ -17,7 +17,7 @@ from .algebra import (
     TensorStructure,
     value_leaves,
 )
-from .algebra.lowering import lower_fold, lower_fold_accumulate
+from .algebra.lowering import lower_fold, lower_fold_accumulate, lower_inclusive_scan
 from .backends.reference import _execute_region
 from .compiler.fold import FoldSpec, TensorSpec
 from .compiler.operator import FoldMaps, FoldOperator
@@ -563,6 +563,153 @@ def verify_algebra(
         torch.testing.assert_close(
             actual_grad, expected_grad, rtol=rtol, atol=atol
         )
+
+    if isinstance(algebra.accumulator, Monoid):
+        _check_scan_lgp_vjp(
+            algebra,
+            resolved_sizes,
+            generator,
+            rtol=rtol,
+            atol=atol,
+            positive_fields=set(),
+        )
+
+
+def _check_scan_lgp_vjp(
+    algebra: FoldAlgebra[Any, Any, Any],
+    resolved_sizes: Mapping[str, int],
+    generator: Any,
+    *,
+    rtol: float,
+    atol: float,
+    positive_fields: set[str],
+) -> None:
+    """Verify inclusive scan forward + LGP reverse suffix-scan backward over A."""
+    import torch
+
+    assert isinstance(algebra.accumulator, Monoid)
+    acc_monoid = cast(Monoid[Any], algebra.accumulator)
+    all_axes = tuple(resolved_sizes.keys())
+    semantic_fields = _structure_fields(algebra.semantic.structure)
+
+    primal_inputs: dict[str, Any] = {}
+    for path, field in semantic_fields:
+        in_name = "_".join(path)
+        shape = tuple(resolved_sizes[a] for a in ("b", "r", *field.inner_axes))
+        t = torch.randn(shape, generator=generator, dtype=getattr(torch, field.dtype)) * 0.5
+        if path[-1] in positive_fields:
+            t = t.exp() + 0.1
+        primal_inputs[in_name] = t.requires_grad_(True)
+
+    # 1. Inclusive scan in execution carrier + semantic projection
+    fwd_ctx = TensorRegionBuilder(all_axes)
+    with trace_scope(fwd_ctx):
+        factors = _expect_from_structure(
+            fwd_ctx, algebra.semantic.structure, ("b", "r"), "in"
+        )
+        lifted = algebra.to_execution(factors)
+        exec_init = algebra.execution.identity()
+        excl_exec, incl_exec, _ = lower_inclusive_scan(
+            fwd_ctx,
+            algebra.execution,
+            lifted,
+            scan_axis="r",
+            initial=exec_init,
+            reverse=False,
+        )
+        sem_out = algebra.to_semantic(incl_exec)
+        _yield_algebra_value(fwd_ctx, excl_exec, "excl")
+        _yield_algebra_value(fwd_ctx, incl_exec, "incl")
+        _yield_algebra_value(fwd_ctx, sem_out, "out")
+    fwd_region = fwd_ctx.finish_region()
+
+    in_args = {
+        f"in.{'.'.join(path)}": primal_inputs["_".join(path)]
+        for path, _ in semantic_fields
+    }
+    fwd_res = _execute_region(fwd_region, in_args, axis_sizes=dict(resolved_sizes))
+    out_keys = [f"out.{'.'.join(path)}" for path, _ in semantic_fields]
+    cotangents = {k: torch.randn_like(fwd_res[k]) for k in out_keys}
+
+    has_discrete_exec = any(
+        field.dtype not in {"float16", "bfloat16", "float32", "float64"}
+        for _, field in _structure_fields(algebra.execution.structure)
+    )
+    if has_discrete_exec:
+        sem_ctx = TensorRegionBuilder(all_axes)
+        with trace_scope(sem_ctx):
+            sem_factors = _expect_from_structure(
+                sem_ctx, algebra.semantic.structure, ("b", "r"), "in"
+            )
+            _, sem_incl, _ = lower_inclusive_scan(
+                sem_ctx,
+                algebra.semantic,
+                sem_factors,
+                scan_axis="r",
+                initial=algebra.semantic.identity(),
+                reverse=False,
+            )
+            _yield_algebra_value(sem_ctx, sem_incl, "out")
+        sem_res = _execute_region(
+            sem_ctx.finish_region(), in_args, axis_sizes=dict(resolved_sizes)
+        )
+        for k in out_keys:
+            torch.testing.assert_close(fwd_res[k], sem_res[k], rtol=rtol, atol=atol)
+        loss = sum((sem_res[k] * cotangents[k]).sum() for k in out_keys)
+    else:
+        loss = sum((fwd_res[k] * cotangents[k]).sum() for k in out_keys)
+    expected_grads = torch.autograd.grad(
+        loss, tuple(primal_inputs.values()), create_graph=False
+    )
+
+    # 2. LGP backward: embed(y_t, Δ_t) -> reverse inclusive suffix scan over A -> finalize
+    bwd_ctx = TensorRegionBuilder(all_axes)
+    with trace_scope(bwd_ctx):
+        b_factors = _expect_from_structure(
+            bwd_ctx, algebra.semantic.structure, ("b", "r"), "in"
+        )
+        b_excl = _expect_from_structure(
+            bwd_ctx, algebra.execution.structure, ("b", "r"), "excl"
+        )
+        b_incl = _expect_from_structure(
+            bwd_ctx, algebra.execution.structure, ("b", "r"), "incl"
+        )
+        b_cot = _expect_from_structure(
+            bwd_ctx, algebra.semantic.structure, ("b", "r"), "cot"
+        )
+        embedded = algebra.embed(b_incl, b_cot)
+        _, suffix_acc, _ = lower_inclusive_scan(
+            bwd_ctx,
+            acc_monoid,
+            embedded,
+            scan_axis="r",
+            initial=acc_monoid.identity(),
+            reverse=True,
+        )
+        if algebra.finalize_context is FinalizeContext.PREFIX:
+            grad_factors = algebra.finalize(b_factors, suffix_acc, prefix=b_excl)
+        else:
+            grad_factors = algebra.finalize(b_factors, suffix_acc)
+        _yield_algebra_value(bwd_ctx, grad_factors, "grad")
+    bwd_region = bwd_ctx.finish_region()
+
+    bwd_args: dict[str, Any] = {
+        f"in.{'.'.join(path)}": primal_inputs["_".join(path)].detach()
+        for path, _ in semantic_fields
+    }
+    for k, v in fwd_res.items():
+        if k.startswith(("excl.", "incl.")):
+            bwd_args[k] = v.detach()
+    for path, _ in semantic_fields:
+        leaf = ".".join(path)
+        bwd_args[f"cot.{leaf}"] = cotangents[f"out.{leaf}"]
+
+    bwd_res = _execute_region(bwd_region, bwd_args, axis_sizes=dict(resolved_sizes))
+    for (path, _), expected_grad in zip(
+        semantic_fields, expected_grads, strict=True
+    ):
+        actual_grad = bwd_res[f"grad.{'.'.join(path)}"]
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=rtol, atol=atol)
 
 
 __all__ = ["verify_algebra"]

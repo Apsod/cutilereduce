@@ -75,8 +75,13 @@ class AxisPartition:
 
     def element_span(self, program: int) -> tuple[int, int]:
         start, end = self.tile_span(program)
-        element_start = start * self.tile
+        element_start = min(self.extent, start * self.tile)
         return element_start, min(self.extent, end * self.tile)
+
+    @property
+    def checkpoint_boundaries(self) -> tuple[int, ...]:
+        """Return the exclusive-prefix element start offset of each program."""
+        return tuple(self.element_span(i)[0] for i in range(self.programs))
 
 
 @dataclass(frozen=True)

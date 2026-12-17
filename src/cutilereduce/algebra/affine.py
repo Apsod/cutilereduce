@@ -10,7 +10,7 @@ from .base import (
     TensorField,
 )
 from .lws import LogWeightedMonoid
-from .product import ProductSemigroup
+from .product import ProductMonoid
 from .semidirect import SemidirectProductAlgebra, SemidirectProductMonoid
 from ..ir import TensorValue, exp, reduce_sum, scan_sum
 
@@ -74,7 +74,7 @@ class LogScaleAffine(SemidirectProductAlgebra):
         affine = AffineMonoid(resolved_axes, dtype)
         self.semantic = affine
         self.execution = affine
-        self.accumulator = ProductSemigroup(
+        self.accumulator = ProductMonoid(
             {
                 "acting": AddMonoid(dtype=dtype),
                 "payload": LogWeightedMonoid(
@@ -129,11 +129,11 @@ class LogScaleAffine(SemidirectProductAlgebra):
         prefix_payload = prefix["payload"]["value"]
         accumulated_scale = accumulator["acting"]["value"]
         accumulated_payload = accumulator["payload"]
-        relative_payload = (
-            exp(accumulated_payload["log_weight"] - prefix_scale)
-            * accumulated_payload["value"]
+        suffix_scale = accumulated_payload["log_weight"] - prefix_scale
+        relative_payload = exp(suffix_scale) * accumulated_payload["value"]
+        local_payload_cotangent = (
+            exp(suffix_scale - local_scale) * accumulated_payload["value"]
         )
-        local_payload_cotangent = exp(-local_scale) * relative_payload
         scale_from_payload = prefix_payload * relative_payload
         if self.payload_axes:
             scale_from_payload = reduce_sum(

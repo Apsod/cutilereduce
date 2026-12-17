@@ -844,17 +844,17 @@ class TensorBuilder:
         region: TensorProgram,
         result_path: tuple[str, ...],
         over: tuple[str, ...],
+        reverse: bool = False,
     ) -> TensorValue:
         """Add one result of a structured associative fold or scan region."""
-        return self._add(
-            op,
-            inputs,
-            axes,
-            dtype,
-            over=over,
-            result_path=result_path,
-            combine_region=region,
-        )
+        attrs: dict[str, Any] = {
+            "over": over,
+            "result_path": result_path,
+            "combine_region": region,
+        }
+        if reverse:
+            attrs["reverse"] = True
+        return self._add(op, inputs, axes, dtype, **attrs)
 
     def contract(
         self,

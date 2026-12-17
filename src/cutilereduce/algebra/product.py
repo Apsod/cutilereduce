@@ -105,6 +105,7 @@ class ProductMonoid(ProductSemigroup, Monoid[CompositeValue]):
         *,
         scan_axis: str,
         initial: CompositeValue,
+        reverse: bool = False,
     ) -> ScanResult[CompositeValue]:
         from .lowering import lower_scan
 
@@ -116,6 +117,7 @@ class ProductMonoid(ProductSemigroup, Monoid[CompositeValue]):
                 values[name],
                 scan_axis=scan_axis,
                 initial=initial[name],
+                reverse=reverse,
             )
             for name, monoid in self.monoids.items()
         }
@@ -152,12 +154,16 @@ class ProductAlgebra(
         self.execution = ProductMonoid(
             {name: algebra.execution for name, algebra in self.components.items()}
         )
-        self.accumulator = ProductSemigroup(
-            {
-                name: algebra.accumulator
-                for name, algebra in self.components.items()
-            }
-        )
+        acc_components = {
+            name: algebra.accumulator
+            for name, algebra in self.components.items()
+        }
+        if all(isinstance(comp, Monoid) for comp in acc_components.values()):
+            self.accumulator: PartialSemigroup[CompositeValue] = ProductMonoid(
+                {name: comp for name, comp in acc_components.items() if isinstance(comp, Monoid)}
+            )
+        else:
+            self.accumulator = ProductSemigroup(acc_components)
 
     def value(self, **components: Any) -> CompositeValue:
         value = CompositeValue(components)

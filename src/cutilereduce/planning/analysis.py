@@ -689,6 +689,24 @@ class PlanningProblem:
             logical = axis if name == "partition_count" else loop_axis
             if logical in self.sizes and isinstance(p.get(name), int) and p[name] > self.sizes[logical]:
                 raise ValueError(f"{name} exceeds the logical extent")
+        if (
+            self.program.requires_prefix
+            and backward
+            and self.target.power_of_two_tiles
+            and axis in self.sizes
+        ):
+            ft = p.get(f"tile.{axis}")
+            bt = p.get(f"backward_tile.{axis}", ft)
+            pc = p.get("partition_count", 1)
+            if isinstance(ft, int) and isinstance(bt, int) and isinstance(pc, int):
+                from .ssa import AxisPartition
+
+                fwd_bounds = AxisPartition(axis, self.sizes[axis], ft, pc).checkpoint_boundaries
+                bwd_bounds = AxisPartition(axis, self.sizes[axis], bt, pc).checkpoint_boundaries
+                if fwd_bounds != bwd_bounds:
+                    raise ValueError(
+                        "prefix backward tile boundaries must match forward checkpoint boundaries"
+                    )
         return axis, loop_axis, p
 
     def estimate(self, family="online", *, parameters=None, backward=False, loop_axis=None, _template=False):
@@ -1128,7 +1146,7 @@ class PlanningProblem:
             cands.append(size)
             return tuple(sorted(set(cands)))
         backward_domains = []
-        if backward and not self.program.requires_prefix:
+        if backward and (not self.program.requires_prefix or self.target.power_of_two_tiles):
             for axis, domain in zip(axes, domains[:len(axes)], strict=True):
                 backward_domains.append(tuple(parameter_domains.pop(f"backward_tile.{axis}", domain)))
             for axis in bwd_inner:
@@ -1159,23 +1177,30 @@ class PlanningProblem:
         pairings = ((grid_value(domains, i), grid_value(backward_domains, (i + offset) % backward_count))
                     for offset in offsets
                     for i in range(forward_count))
+        explicit_partitions = (
+            tuple(parameter_domains.pop("partition_count"))
+            if "partition_count" in parameter_domains
+            else None
+        )
         for values, backward_values in pairings:
             params = {f"tile.{axis}": value for axis, value in zip(fwd_axes, values, strict=True)}
             params.update({f"backward_tile.{axis}": value
                            for axis, value in zip(bwd_axes, backward_values, strict=False)})
             for plan in families:
                 if plan.name.startswith("partial"):
-                    if "partition_count" in parameter_domains:
-                        partitions = tuple(parameter_domains["partition_count"])
-                    else:
-                        fold_ax = axes[-1]
-                        fold_tiles = (
-                            self.sizes[fold_ax] + params[f"tile.{fold_ax}"] - 1
-                        ) // params[f"tile.{fold_ax}"]
-                        max_p = min(
-                            fold_tiles,
-                            self.target.max_partitions or fold_tiles,
+                    fold_ax = axes[-1]
+                    fold_tiles = (
+                        self.sizes[fold_ax] + params[f"tile.{fold_ax}"] - 1
+                    ) // params[f"tile.{fold_ax}"]
+                    max_p = min(
+                        fold_tiles,
+                        self.target.max_partitions or fold_tiles,
+                    )
+                    if explicit_partitions is not None:
+                        partitions = tuple(
+                            p for p in explicit_partitions if p <= max_p
                         )
+                    else:
                         p_set = {1, min(max_p, self.target.workers)}
                         for cand_p in (4, 16, 64, 128):
                             if cand_p <= max_p:
@@ -1187,6 +1212,22 @@ class PlanningProblem:
                     partitions = (1,)
                 loops = (axes[-1],) if self.program.requires_prefix or not backward else axes
                 for partition in partitions:
+                    if (
+                        backward
+                        and self.program.requires_prefix
+                        and self.target.power_of_two_tiles
+                    ):
+                        fold_ax = axes[-1]
+                        ft = params[f"tile.{fold_ax}"]
+                        bt = params.get(f"backward_tile.{fold_ax}", ft)
+                        if ft != bt:
+                            from .ssa import AxisPartition
+
+                            if (
+                                AxisPartition(fold_ax, self.sizes[fold_ax], ft, partition).checkpoint_boundaries
+                                != AxisPartition(fold_ax, self.sizes[fold_ax], bt, partition).checkpoint_boundaries
+                            ):
+                                continue
                     for fwd_fmode in fwd_frontier_modes:
                         if fwd_fmode == 2:
                             if plan.name != "online":

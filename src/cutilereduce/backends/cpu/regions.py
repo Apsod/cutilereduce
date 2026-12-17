@@ -309,6 +309,7 @@ def _emit_region(
                 and _attr(candidate, "over") == _attr(node, "over")
             )
             scan_axis = _attr(node, "over")[0]
+            reverse = bool(_attr(node, "reverse", False))
             prefix_nodes = {
                 tuple(_attr(candidate, "result_path")): candidate
                 for candidate in group
@@ -319,24 +320,31 @@ def _emit_region(
                 for candidate in group
                 if candidate.op == "associative_scan_final"
             }
-            paths = tuple(prefix_nodes)
+            combine_region = program_to_region(combine)
+            paths = tuple(
+                tuple(res_name.split(".")) for res_name, _ in combine_region.results
+            )
             leaf_count = len(paths)
             factor_ids = node.inputs[:leaf_count]
             initial_ids = node.inputs[leaf_count:]
             if len(initial_ids) != leaf_count:
                 raise ValueError("structured scan inputs do not match results")
             scan_index = f"scan_{node.id}"
+            pos_expr = (
+                f"({sizes[scan_axis] - 1} - {scan_index})" if reverse else scan_index
+            )
             state_names = {
                 path: f"state_{node.id}_{index}" for index, path in enumerate(paths)
             }
             for path, initial_id in zip(paths, initial_ids, strict=True):
                 lines.append(f"  auto {state_names[path]} = {values[initial_id]};")
-                prefix_node = prefix_nodes[path]
-                prefix_name = f"v{prefix_node.id}"
-                lines.append(
-                    f"  auto {prefix_name} = at::empty({_axes_literal(prefix_node.axes, sizes)}, at::TensorOptions().dtype({_CPP_DTYPE[prefix_node.dtype]}));"
-                )
-                values[prefix_node.id] = prefix_name
+                if path in prefix_nodes:
+                    prefix_node = prefix_nodes[path]
+                    prefix_name = f"v{prefix_node.id}"
+                    lines.append(
+                        f"  auto {prefix_name} = at::empty({_axes_literal(prefix_node.axes, sizes)}, at::TensorOptions().dtype({_CPP_DTYPE[prefix_node.dtype]}));"
+                    )
+                    values[prefix_node.id] = prefix_name
             lines.append(
                 f"  for (int64_t {scan_index} = 0; {scan_index} < {sizes[scan_axis]}; ++{scan_index}) {{"
             )
@@ -346,22 +354,27 @@ def _emit_region(
                 dimension = factor_node.axes.index(scan_axis)
                 factor_name = f"factor_{node.id}_{len(factor_names)}"
                 lines.append(
-                    f"    auto {factor_name} = {values[factor_id]}.select({dimension}, {scan_index});"
+                    f"    auto {factor_name} = {values[factor_id]}.select({dimension}, {pos_expr});"
                 )
                 factor_names[path] = factor_name
-                prefix_node = prefix_nodes[path]
-                prefix_dimension = prefix_node.axes.index(scan_axis)
-                lines.append(
-                    f"    {values[prefix_node.id]}.select({prefix_dimension}, {scan_index}).copy_({state_names[path]});"
-                )
-            combine_region = program_to_region(combine)
+                if path in prefix_nodes:
+                    prefix_node = prefix_nodes[path]
+                    prefix_dimension = prefix_node.axes.index(scan_axis)
+                    lines.append(
+                        f"    {values[prefix_node.id]}.select({prefix_dimension}, {pos_expr}).copy_({state_names[path]});"
+                    )
             combine_arguments = []
             for argument, _ in combine_region.arguments:
                 side, *path_parts = argument.split(".")
                 path = tuple(path_parts)
-                combine_arguments.append(
-                    state_names[path] if side == "left" else factor_names[path]
-                )
+                if reverse:
+                    combine_arguments.append(
+                        factor_names[path] if side == "left" else state_names[path]
+                    )
+                else:
+                    combine_arguments.append(
+                        state_names[path] if side == "left" else factor_names[path]
+                    )
             combined_name = f"combined_{node.id}"
             lines.append(
                 f"    auto {combined_name} = {nested_names[id(combine)]}({', '.join(combine_arguments)});"

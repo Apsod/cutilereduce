@@ -4,7 +4,37 @@ from __future__ import annotations
 
 from typing import Any
 
-from .planning.driver import analyze, compile_report, tune_report
+from .compiler.scan import ScanOperator
+from .planning.driver import analyze as _analyze_fold, compile_report, tune_report
+from .planning.scan import analyze_scan, compile_scan, tune_scan
+
+
+def analyze(
+    operator,
+    sizes,
+    *,
+    backend,
+    hardware,
+    backward=False,
+    **kwargs,
+):
+    if isinstance(operator, ScanOperator):
+        return analyze_scan(
+            operator,
+            sizes,
+            backend=backend,
+            hardware=hardware,
+            backward=backward,
+            **kwargs,
+        )
+    return _analyze_fold(
+        operator,
+        sizes,
+        backend=backend,
+        hardware=hardware,
+        backward=backward,
+        **kwargs,
+    )
 
 
 def compile(
@@ -20,6 +50,18 @@ def compile(
     precision=None,
 ):
     """Analytically select and compile without running a benchmark."""
+    if isinstance(operator, ScanOperator):
+        return compile_scan(
+            operator,
+            sizes,
+            backend=backend,
+            hardware=hardware,
+            backward=backward,
+            candidate=candidate,
+            max_candidates=max_candidates,
+            parameter_domains=parameter_domains,
+            precision=precision,
+        )
     if candidate is not None and candidate.backward != backward:
         raise ValueError("candidate direction does not match requested workload")
     report = analyze(
@@ -59,6 +101,25 @@ def tune(
     precision=None,
 ):
     """Analytical pruning/top-k followed by validation and empirical selection."""
+    if isinstance(operator, ScanOperator):
+        return tune_scan(
+            operator,
+            sizes,
+            inputs,
+            backend=backend,
+            hardware=hardware,
+            reference=reference,
+            backward=backward,
+            candidate_count=candidate_count,
+            max_candidates=max_candidates,
+            parameter_domains=parameter_domains,
+            candidates=candidates,
+            warmup=warmup,
+            iterations=iterations,
+            rtol=rtol,
+            atol=atol,
+            precision=precision,
+        )
     report = analyze(
         operator,
         sizes,

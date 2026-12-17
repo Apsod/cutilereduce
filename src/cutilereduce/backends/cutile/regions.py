@@ -294,6 +294,70 @@ def _eligible_mma_accumulator_plans(
     return eligible
 
 
+def _is_power_of_two(n: int) -> bool:
+    return n >= 1 and (n & (n - 1)) == 0
+
+
+def _can_blelloch_lift(child: TensorRegion) -> bool:
+    return not any(
+        n.op in {"axis_index", "domain_valid"}
+        or n.op.startswith("associative_")
+        for n in child.nodes
+    )
+
+
+def _insert_axis_ordered(
+    axes: tuple[str, ...], axis: str, axis_order: tuple[str, ...]
+) -> tuple[str, ...]:
+    if axis in axes:
+        return axes
+    present = set(axes) | {axis}
+    ordered = tuple(a for a in axis_order if a in present)
+    if len(ordered) == len(present):
+        return ordered
+    return (axis, *axes)
+
+
+def _lift_region_with_axis(
+    child: TensorRegion, axis: str, axis_order: tuple[str, ...]
+) -> TensorRegion:
+    """Lift a monoid combine region across an extra parallel batch axis."""
+    from dataclasses import replace
+
+    lifted_axes = _insert_axis_ordered(child.axes, axis, axis_order)
+    has_axis: dict[int, bool] = {}
+    new_nodes: list[TensorNode] = []
+    for node in child.nodes:
+        if node.op == "argument":
+            needs = True
+        elif node.op in {"constant", "zero", "full"}:
+            needs = False
+        else:
+            needs = any(has_axis[inp] for inp in node.inputs)
+        has_axis[node.id] = needs
+        if not needs:
+            new_nodes.append(node)
+            continue
+        new_axes = _insert_axis_ordered(node.axes, axis, axis_order)
+        new_attrs = node.attributes
+        if node.op in {"contract", "contract_accumulate"}:
+            part = _attribute(node, "contraction_axes")
+            if isinstance(part, ContractionAxes):
+                new_batch = _insert_axis_ordered(part.batch, axis, axis_order)
+                new_part = replace(part, batch=new_batch)
+                new_attrs = tuple(
+                    (k, new_part if k == "contraction_axes" else v)
+                    for k, v in node.attributes
+                )
+        new_nodes.append(replace(node, axes=new_axes, attributes=new_attrs))
+    return TensorRegion(
+        axes=lifted_axes,
+        nodes=tuple(new_nodes),
+        arguments=child.arguments,
+        results=child.results,
+    )
+
+
 def _emit_region(
     name: str,
     region: TensorRegion,
@@ -306,21 +370,43 @@ def _emit_region(
     outer_coord_axes: tuple[str, ...] = (),
     extra_return_ids: tuple[int, ...] = (),
 ) -> str:
-    nested_names: dict[int, str] = {}
+    nested_names: dict[Any, str] = {}
     nested_helpers: list[str] = []
 
     def collect_nested(current: TensorRegion, local_tiles: dict[str, int]) -> None:
         for item in current.nodes:
             combine = _attribute(item, "combine_region")
-            if isinstance(combine, TensorProgram) and id(combine) not in nested_names:
-                child = program_to_region(combine)
-                child_tiles = {a: local_tiles[a] for a in child.axes if a in local_tiles}
+            if not isinstance(combine, TensorProgram):
+                continue
+            child = program_to_region(combine)
+            child_tiles = {a: local_tiles[a] for a in child.axes if a in local_tiles}
+            if id(combine) not in nested_names:
                 collect_nested(child, child_tiles)
                 helper_name = f"_{name}_combine_{len(nested_names)}"
                 nested_names[id(combine)] = helper_name
                 nested_helpers.append(
                     _emit_region_body(helper_name, child, sizes, child_tiles, nested_names)
                 )
+            over = tuple(_attribute(item, "over", ()))
+            if item.op == "associative_fold" and len(over) == 1 and _can_blelloch_lift(child):
+                fold_axis = over[0]
+                ext = local_tiles.get(fold_axis, sizes[fold_axis])
+                if _is_power_of_two(ext) and ext >= 2:
+                    lifted = _lift_region_with_axis(child, fold_axis, current.axes)
+                    half = ext // 2
+                    while half >= 1:
+                        bkey = (id(combine), fold_axis, half)
+                        if bkey not in nested_names:
+                            bname = f"_{name}_bcomb_{len(nested_names)}_{half}"
+                            nested_names[bkey] = bname
+                            b_sizes = {**sizes, fold_axis: half}
+                            b_tiles = {**child_tiles, fold_axis: half}
+                            nested_helpers.append(
+                                _emit_region_body(
+                                    bname, lifted, b_sizes, b_tiles, nested_names
+                                )
+                            )
+                        half //= 2
 
     collect_nested(region, tiles)
     body = _emit_region_body(
@@ -726,7 +812,7 @@ def _emit_region_body(
     region: TensorRegion,
     sizes: dict[str, int],
     tiles: dict[str, int],
-    nested_names: dict[int, str],
+    nested_names: dict[Any, str],
     *,
     accumulator_params: dict[str, str] | None = None,
     fp32_results: set[str] | None = None,
@@ -842,6 +928,7 @@ def _emit_region_body(
                     raise ValueError("associative scan requires one axis")
                 scan_axis = over_axes[0]
                 scan_extent = tiles.get(scan_axis, sizes[scan_axis])
+                reverse = bool(_attribute(node, "reverse", False))
                 prefix_nodes = {
                     tuple(_attribute(c, "result_path")): c
                     for c in group
@@ -852,11 +939,17 @@ def _emit_region_body(
                     for c in group
                     if c.op == "associative_scan_final"
                 }
-                paths = tuple(prefix_nodes or final_nodes)
+                combine_region = program_to_region(combine)
+                paths = tuple(
+                    tuple(res_name.split(".")) for res_name, _ in combine_region.results
+                )
                 leaf_count = len(paths)
                 factor_ids = node.inputs[:leaf_count]
                 initial_ids = node.inputs[leaf_count:]
+                # Masked-where scan (zero ct.insert, zero ct.cat; works across
+                # all tileiras versions, any scan extent, and forward or reverse).
                 state_names: dict[tuple[str, ...], str] = {}
+                idx_vars: dict[tuple[str, ...], str] = {}
                 for idx, (path, factor_id, initial_id) in enumerate(
                     zip(paths, factor_ids, initial_ids, strict=True)
                 ):
@@ -875,7 +968,18 @@ def _emit_region_body(
                             f"    {p_var} = ct.zeros({_tuple(_shape(p_node.axes, sizes, tiles))}, {_CT_DTYPE[p_node.dtype]})"
                         )
                         values[p_node.id] = p_var
+                        p_dim = p_node.axes.index(scan_axis)
+                        idx_shape = tuple(
+                            scan_extent if d == p_dim else 1
+                            for d in range(len(p_node.axes))
+                        )
+                        ivar = f"scan_idx_{node.id}_{idx}"
+                        lines.append(
+                            f"    {ivar} = ct.reshape(ct.arange({scan_extent}, dtype=ct.int32), {_tuple(idx_shape)})"
+                        )
+                        idx_vars[path] = ivar
                 scan_var = f"scan_{node.id}"
+                pos_expr = f"({scan_extent - 1} - {scan_var})" if reverse else scan_var
                 lines.append(f"    for {scan_var} in range({scan_extent}):")
                 factor_names: dict[tuple[str, ...], str] = {}
                 for idx, (path, factor_id) in enumerate(
@@ -890,15 +994,11 @@ def _emit_region_body(
                             1 if d == p_dim else tiles.get(a, sizes[a])
                             for d, a in enumerate(p_node.axes)
                         )
-                        p_grid = _tuple(
-                            tuple(
-                                scan_var if d == p_dim else 0
-                                for d in range(len(p_node.axes))
-                            )
-                        )
+                        p_shape = _shape(p_node.axes, sizes, tiles)
                         lines.append(
-                            f"        {values[p_node.id]} = ct.insert({values[p_node.id]}, {p_grid}, "
-                            f"ct.reshape({state_names[path]}, {_tuple(p_slice)}))"
+                            f"        {values[p_node.id]} = ct.where({idx_vars[path]} == {pos_expr}, "
+                            f"ct.broadcast_to(ct.reshape({state_names[path]}, {_tuple(p_slice)}), {_tuple(p_shape)}), "
+                            f"{values[p_node.id]})"
                         )
                     f_dim = f_node.axes.index(scan_axis)
                     f_slice = tuple(
@@ -907,7 +1007,7 @@ def _emit_region_body(
                     )
                     f_grid = _tuple(
                         tuple(
-                            scan_var if d == f_dim else 0
+                            pos_expr if d == f_dim else 0
                             for d in range(len(f_node.axes))
                         )
                     )
@@ -917,14 +1017,18 @@ def _emit_region_body(
                         f"        {f_var} = ct.reshape(ct.extract({values[factor_id]}, {f_grid}, {_tuple(f_slice)}), "
                         f"{_tuple(_shape(s_axes, sizes, tiles))})"
                     )
-                combine_region = program_to_region(combine)
                 combine_args = []
                 for arg_name, _ in combine_region.arguments:
                     side, *parts = arg_name.split(".")
                     p_key = tuple(parts)
-                    combine_args.append(
-                        state_names[p_key] if side == "left" else factor_names[p_key]
-                    )
+                    if not reverse:
+                        combine_args.append(
+                            state_names[p_key] if side == "left" else factor_names[p_key]
+                        )
+                    else:
+                        combine_args.append(
+                            factor_names[p_key] if side == "left" else state_names[p_key]
+                        )
                 comb_var = f"combined_{node.id}"
                 lines.append(
                     f"        {comb_var} = {nested_names[id(combine)]}({', '.join(combine_args)})"
@@ -937,68 +1041,152 @@ def _emit_region_body(
                 fold_nodes = {
                     tuple(_attribute(c, "result_path")): c for c in group
                 }
-                paths = tuple(fold_nodes)
+                combine_region = program_to_region(combine)
+                paths = tuple(
+                    tuple(res_name.split(".")) for res_name, _ in combine_region.results
+                )
                 leaf_count = len(paths)
                 factor_ids = node.inputs[:leaf_count]
                 initial_ids = node.inputs[leaf_count:]
-                state_names = {}
-                for idx, (path, factor_id, initial_id) in enumerate(
-                    zip(paths, factor_ids, initial_ids, strict=True)
-                ):
-                    f_node = region.nodes[factor_id]
-                    i_node = region.nodes[initial_id]
-                    s_axes = tuple(a for a in f_node.axes if a not in over_axes)
-                    s_var = f"state_{node.id}_{idx}"
-                    state_names[path] = s_var
-                    lines.append(
-                        f"    {s_var} = {_aligned(values[initial_id], i_node.axes, s_axes, sizes, tiles)}"
-                    )
-                loop_vars = {
-                    ax: f"fold_{node.id}_{d}" for d, ax in enumerate(over_axes)
-                }
-                indent = "    "
-                for ax in over_axes:
-                    ext = tiles.get(ax, sizes[ax])
-                    lines.append(f"{indent}for {loop_vars[ax]} in range({ext}):")
-                    indent += "    "
-                factor_names = {}
-                for idx, (path, factor_id) in enumerate(
-                    zip(paths, factor_ids, strict=True)
-                ):
-                    f_node = region.nodes[factor_id]
-                    s_axes = tuple(a for a in f_node.axes if a not in over_axes)
-                    f_slice = tuple(
-                        1 if a in loop_vars else tiles.get(a, sizes[a])
-                        for a in f_node.axes
-                    )
-                    f_grid = _tuple(
-                        tuple(
-                            loop_vars[a] if a in loop_vars else 0
+                fold_axis_1d = over_axes[0] if len(over_axes) == 1 else None
+                fold_ext_1d = (
+                    tiles.get(fold_axis_1d, sizes[fold_axis_1d])
+                    if fold_axis_1d is not None
+                    else 0
+                )
+                use_tree_fold = (
+                    fold_axis_1d is not None
+                    and _is_power_of_two(fold_ext_1d)
+                    and fold_ext_1d >= 2
+                    and (id(combine), fold_axis_1d, fold_ext_1d // 2) in nested_names
+                    and all(fold_axis_1d in region.nodes[fid].axes for fid in factor_ids)
+                )
+                if use_tree_fold:
+                    assert fold_axis_1d is not None
+                    cur_vars = {
+                        path: values[fid]
+                        for path, fid in zip(paths, factor_ids, strict=True)
+                    }
+                    f_axes_by_path = {
+                        path: region.nodes[fid].axes
+                        for path, fid in zip(paths, factor_ids, strict=True)
+                    }
+                    s_axes_by_path = {
+                        path: tuple(a for a in f_axes_by_path[path] if a != fold_axis_1d)
+                        for path in paths
+                    }
+                    width = fold_ext_1d
+                    lvl = 0
+                    while width > 1:
+                        half = width // 2
+                        even_vars = {}
+                        odd_vars = {}
+                        for idx, path in enumerate(paths):
+                            f_axes = f_axes_by_path[path]
+                            f_dim = f_axes.index(fold_axis_1d)
+                            base_shape = tuple(
+                                width if d == f_dim else tiles.get(a, sizes[a])
+                                for d, a in enumerate(f_axes)
+                            )
+                            pair_shape = (*base_shape[:f_dim], half, 2, *base_shape[f_dim + 1 :])
+                            slice_shape = (*base_shape[:f_dim], half, 1, *base_shape[f_dim + 1 :])
+                            half_shape = (*base_shape[:f_dim], half, *base_shape[f_dim + 1 :])
+                            even_idx = tuple(0 for _ in pair_shape)
+                            odd_idx = tuple(
+                                1 if d == f_dim + 1 else 0 for d in range(len(pair_shape))
+                            )
+                            pvar = f"fup_p_{node.id}_{lvl}_{idx}"
+                            evar = f"fup_e_{node.id}_{lvl}_{idx}"
+                            ovar = f"fup_o_{node.id}_{lvl}_{idx}"
+                            lines.append(
+                                f"    {pvar} = ct.reshape({cur_vars[path]}, {_tuple(pair_shape)})"
+                            )
+                            lines.append(
+                                f"    {evar} = ct.reshape(ct.extract({pvar}, {_tuple(even_idx)}, {_tuple(slice_shape)}), {_tuple(half_shape)})"
+                            )
+                            lines.append(
+                                f"    {ovar} = ct.reshape(ct.extract({pvar}, {_tuple(odd_idx)}, {_tuple(slice_shape)}), {_tuple(half_shape)})"
+                            )
+                            even_vars[path] = evar
+                            odd_vars[path] = ovar
+                        bcomb = nested_names[(id(combine), fold_axis_1d, half)]
+                        cargs = [
+                            even_vars[tuple(an.split(".")[1:])]
+                            if an.startswith("left.")
+                            else odd_vars[tuple(an.split(".")[1:])]
+                            for an, _ in combine_region.arguments
+                        ]
+                        cvar = f"fup_c_{node.id}_{lvl}"
+                        lines.append(f"    {cvar} = {bcomb}({', '.join(cargs)})")
+                        cur_vars = {
+                            path: f"{cvar}[{idx}]" for idx, path in enumerate(paths)
+                        }
+                        width = half
+                        lvl += 1
+                    for path, fold_node in fold_nodes.items():
+                        fvar = f"v{fold_node.id}"
+                        lines.append(
+                            f"    {fvar} = ct.reshape({cur_vars[path]}, {_tuple(_shape(s_axes_by_path[path], sizes, tiles))})"
+                        )
+                        values[fold_node.id] = fvar
+                else:
+                    state_names = {}
+                    for idx, (path, factor_id, initial_id) in enumerate(
+                        zip(paths, factor_ids, initial_ids, strict=True)
+                    ):
+                        f_node = region.nodes[factor_id]
+                        i_node = region.nodes[initial_id]
+                        s_axes = tuple(a for a in f_node.axes if a not in over_axes)
+                        s_var = f"state_{node.id}_{idx}"
+                        state_names[path] = s_var
+                        lines.append(
+                            f"    {s_var} = {_aligned(values[initial_id], i_node.axes, s_axes, sizes, tiles)}"
+                        )
+                    loop_vars = {
+                        ax: f"fold_{node.id}_{d}" for d, ax in enumerate(over_axes)
+                    }
+                    indent = "    "
+                    for ax in over_axes:
+                        ext = tiles.get(ax, sizes[ax])
+                        lines.append(f"{indent}for {loop_vars[ax]} in range({ext}):")
+                        indent += "    "
+                    factor_names = {}
+                    for idx, (path, factor_id) in enumerate(
+                        zip(paths, factor_ids, strict=True)
+                    ):
+                        f_node = region.nodes[factor_id]
+                        s_axes = tuple(a for a in f_node.axes if a not in over_axes)
+                        f_slice = tuple(
+                            1 if a in loop_vars else tiles.get(a, sizes[a])
                             for a in f_node.axes
                         )
-                    )
-                    f_var = f"factor_{node.id}_{idx}"
-                    factor_names[path] = f_var
+                        f_grid = _tuple(
+                            tuple(
+                                loop_vars[a] if a in loop_vars else 0
+                                for a in f_node.axes
+                            )
+                        )
+                        f_var = f"factor_{node.id}_{idx}"
+                        factor_names[path] = f_var
+                        lines.append(
+                            f"{indent}{f_var} = ct.reshape(ct.extract({values[factor_id]}, {f_grid}, {_tuple(f_slice)}), "
+                            f"{_tuple(_shape(s_axes, sizes, tiles))})"
+                        )
+                    combine_args = []
+                    for arg_name, _ in combine_region.arguments:
+                        side, *parts = arg_name.split(".")
+                        p_key = tuple(parts)
+                        combine_args.append(
+                            state_names[p_key] if side == "left" else factor_names[p_key]
+                        )
+                    comb_var = f"combined_{node.id}"
                     lines.append(
-                        f"{indent}{f_var} = ct.reshape(ct.extract({values[factor_id]}, {f_grid}, {_tuple(f_slice)}), "
-                        f"{_tuple(_shape(s_axes, sizes, tiles))})"
+                        f"{indent}{comb_var} = {nested_names[id(combine)]}({', '.join(combine_args)})"
                     )
-                combine_region = program_to_region(combine)
-                combine_args = []
-                for arg_name, _ in combine_region.arguments:
-                    side, *parts = arg_name.split(".")
-                    p_key = tuple(parts)
-                    combine_args.append(
-                        state_names[p_key] if side == "left" else factor_names[p_key]
-                    )
-                comb_var = f"combined_{node.id}"
-                lines.append(
-                    f"{indent}{comb_var} = {nested_names[id(combine)]}({', '.join(combine_args)})"
-                )
-                for idx, path in enumerate(paths):
-                    lines.append(f"{indent}{state_names[path]} = {comb_var}[{idx}]")
-                for path, fold_node in fold_nodes.items():
-                    values[fold_node.id] = state_names[path]
+                    for idx, path in enumerate(paths):
+                        lines.append(f"{indent}{state_names[path]} = {comb_var}[{idx}]")
+                    for path, fold_node in fold_nodes.items():
+                        values[fold_node.id] = state_names[path]
             continue
         variable = f"v{node.id}"
         expression = _emit_node_expr(

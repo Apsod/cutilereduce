@@ -55,11 +55,12 @@ class AddMonoid(Monoid[ScalarRecord]):
         *,
         scan_axis: str,
         initial: ScalarRecord,
+        reverse: bool = False,
     ) -> ScanResult[ScalarRecord]:
         self.validate(values, label="additive scan values")
         self.validate(initial, label="additive scan initial")
         prefixes = initial.value + scan_sum(
-            values.value, over=scan_axis, exclusive=True
+            values.value, over=scan_axis, exclusive=True, reverse=reverse
         )
         final = initial.value + reduce_sum(values.value, (scan_axis,))
         return ScanResult(

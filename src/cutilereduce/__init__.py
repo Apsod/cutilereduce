@@ -61,6 +61,13 @@ from cutilereduce.compiler.operator import (
     FoldOperator,
     fold,
 )
+from cutilereduce.compiler.scan import (
+    ScanMaps,
+    ScanOperator,
+    ScanProgram,
+    ScanSpec,
+    scan,
+)
 from .api import analyze, compile, jit_fold, tune
 from .testing import verify_algebra
 from .backends.cpu.backend import CpuBackend
@@ -68,4 +75,4 @@ from .backends.cpu.schedule import CpuTarget
 from .backends.cutile.backend import CuTileBackend
 from .backends.cutile.target import CuTileTarget
 
-__all__ = ['Add', 'AddMonoid', 'Affine', 'AffineLWS', 'AffineLWSExecutionMonoid', 'AffineLWSMonoid', 'AffineMonoid', 'AlgebraStructure', 'AlgebraValue', 'CompositeStructure', 'CompositeValue', 'ContractionPrecision', 'CpuBackend', 'CpuTarget', 'CuTileBackend', 'CuTileTarget', 'FinalizeContext', 'FoldAlgebra', 'FoldFactor', 'FoldMaps', 'FoldOperator', 'FoldSpec', 'LogPolarComplexProduct', 'LogPolarExecutionMonoid', 'LogPolarExecutionState', 'LogPolarMonoid', 'LogPolarValue', 'LogScaleAffine', 'LogSumExp', 'LogWeightedSum', 'MapFunction', 'Monoid', 'OutputFunction', 'PartialSemigroup', 'PrecisionPolicy', 'Product', 'ProductAlgebra', 'ProductMonoid', 'ProductSemigroup', 'ScanResult', 'SemidirectProduct', 'SemidirectProductAlgebra', 'SemidirectProductMonoid', 'StructuredValue', 'TensorBuilder', 'TensorField', 'TensorSignature', 'TensorSpec', 'TensorStructure', 'TensorValue', 'analyze', 'compile', 'current_builder', 'fold', 'jit_fold', 'record', 'trace_scope', 'tune', 'verify_algebra']
+__all__ = ['Add', 'AddMonoid', 'Affine', 'AffineLWS', 'AffineLWSExecutionMonoid', 'AffineLWSMonoid', 'AffineMonoid', 'AlgebraStructure', 'AlgebraValue', 'CompositeStructure', 'CompositeValue', 'ContractionPrecision', 'CpuBackend', 'CpuTarget', 'CuTileBackend', 'CuTileTarget', 'FinalizeContext', 'FoldAlgebra', 'FoldFactor', 'FoldMaps', 'FoldOperator', 'FoldSpec', 'LogPolarComplexProduct', 'LogPolarExecutionMonoid', 'LogPolarExecutionState', 'LogPolarMonoid', 'LogPolarValue', 'LogScaleAffine', 'LogSumExp', 'LogWeightedSum', 'MapFunction', 'Monoid', 'OutputFunction', 'PartialSemigroup', 'PrecisionPolicy', 'Product', 'ProductAlgebra', 'ProductMonoid', 'ProductSemigroup', 'ScanMaps', 'ScanOperator', 'ScanProgram', 'ScanResult', 'ScanSpec', 'SemidirectProduct', 'SemidirectProductAlgebra', 'SemidirectProductMonoid', 'StructuredValue', 'TensorBuilder', 'TensorField', 'TensorSignature', 'TensorSpec', 'TensorStructure', 'TensorValue', 'analyze', 'compile', 'current_builder', 'fold', 'jit_fold', 'record', 'scan', 'trace_scope', 'tune', 'verify_algebra']
