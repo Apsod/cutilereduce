@@ -17,15 +17,21 @@ The implementation is organized by responsibility:
 ```text
 cutilereduce/
   core/               Symbolic expressions, polynomials, and accounting measures
-  ir/                 Scoped tensor SSA, PrecisionPolicy, map VJPs, rewrite passes,
-                      facts (InnerAxisPlan, ChunkedFrontierPlan), shared RegionPlan
-                      (fusion/liveness/reuse), and ContractionPlan
-  algebra/            @record carriers, Monoid/FoldAlgebra definitions and fallbacks
-  compiler/           FoldSpec, @fold / FoldOperator, region and backward lowering
+  ir/                 Scoped tensor SSA, tile-local axis aliasing (rename_axis),
+                      uint32 modular arithmetic, PrecisionPolicy, map VJPs,
+                      rewrite passes, facts (InnerAxisPlan, ChunkedFrontierPlan),
+                      shared RegionPlan (fusion/liveness/reuse), ContractionPlan
+  algebra/            @record carriers, Monoid/FoldAlgebra definitions (Add, LSE,
+                      LWS, LogScaledSumMonoid, LogPolarComplexProduct, Affine,
+                      AffineLWS, Product, SemidirectProduct) & vectorized lower_scan
+  compiler/           FoldSpec / @fold, ScanSpec / @scan, ScanFoldSpec / @scan_fold,
+                      symbolic region and LGP / dual-LGP backward lowering
   planning/           Schedule templates, PrimitivePlan (including ChunkedFrontierStage),
-                      TiledStage SSA, ownership, analytical sweeps, and stagewise tuning
+                      TiledStage SSA, ownership, analytical sweeps, stagewise fold
+                      tuning, and scan / scan-fold planners (scan.py, scan_fold.py)
   backends/
-    reference.py      Deterministic tensor-region and PrimitivePlan interpreter
+    reference.py      Deterministic tensor-region, PrimitivePlan, Scan, and ScanFold
+                      interpreter
     cpu/
       _loops.py       CPU-private recursive loop nest lowered from PrimitivePlan
       schedule.py     CPU schedule specialization and storage decisions
@@ -43,8 +49,10 @@ cutilereduce/
       stages.py       CuTile StagedPlan builders and single/multi-kernel stage runners
       regions.py      Tensor-region → CuTile function emission (with inner K-tiling)
       codegen.py      CuTile kernel emission facade (_codegen_common, _codegen_forward,
-                      _codegen_backward, _codegen_frontier)
-      runtime.py      Multi-stage launch, cached chunk scratch, and autograd runtime
+                      _codegen_backward, _codegen_frontier, _codegen_scan,
+                      _codegen_scan_fold)
+      runtime.py      Multi-stage launch, cached chunk scratch, and autograd runtimes
+                      (runtime.py, runtime_scan.py, runtime_scan_fold.py)
       execution.py    cuda.tile.tune and L2-flushed adaptive CUDA-event timing adapter
       tuning.py       tune_cutile and compile_cutile_candidate entry points
 ```
@@ -97,8 +105,13 @@ comparisons (`<`, `<=`, `==`, `!=`, `>=`, `>`), the DSL provides:
   `sqrt`, `rsqrt`, `abs`, `sin`, `cos`, `tanh`, and `sigmoid`;
 - `minimum`, `maximum`, and `clamp(x, min=..., max=...)`, with constant bounds;
 - `log1p`, `expm1`, and derived stable `softplus` and `logaddexp` expressions;
-- boolean `logical_and`, `logical_or`, `logical_not` (`&`, `|`, `~`), and integer
-  `floor_divide` and `remainder` (`//`, `%`), with Python sign conventions;
+- boolean `logical_and`, `logical_or`, `logical_not` (`&`, `|`, `~`), integer
+  `floor_divide` and `remainder` (`//`, `%`), and unsigned `uint32` modular
+  arithmetic (used by `LogPolarComplexProduct` for exact phase accumulation);
+- `rename_axis(x, old, new)`, a zero-cost tile-local axis alias (recorded in
+  `TensorProgram.axis_aliases` / `TensorRegion.axis_aliases` and resolved to
+  root extents by cost/facts/backends) so `lower_scan` can form intra-tile
+  $T_R \times T_R$ causal contractions without polluting global operator specs;
 - `stop_gradient(x)`, a forward identity that cuts only that use's VJP path.
 
 Operands broadcast by named axes and must have matching tensor dtypes; use
@@ -600,14 +613,22 @@ class ExampleExecutionMonoid(Monoid[ExampleCarrier]):
 `lower_fold` and `lower_scan` are optional optimizations. Compiler-owned
 `lower_fold(monoid, ...)` and `lower_scan(monoid, ...)` emit structured
 associative IR operations using `identity` and `combine` when no specialization
-is provided. A scan returns both exclusive per-element prefixes and its final
-carrier, without prescribing whether either is materialized by a backend.
-The built-in Add monoid expands its scan to `scan_sum`, and products derive
-component scans. Coupled monoids such as LWS and affine-LWS currently retain
-the generic associative scan with its explicit combine region. They should
-only override `lower_scan` when they can emit an actual equivalent tensor
-program; naming an opaque monoid-specific operation is not considered a
-lowering.
+is provided (falling back to a masked `ct.where` loop on CuTile for arbitrary
+custom `@record` monoids). A scan supports both `reverse=False` and
+`reverse=True`, returning exclusive per-element prefixes and its final carrier
+without prescribing whether either is materialized by a backend.
+All built-in monoids now provide vectorized `lower_scan` implementations:
+`Add` and `LogPolar*` lower to `scan_sum` (`ct.cumsum`), products decompose
+component-wise, and `Affine`, `LogWeightedMonoid`, `LogScaledSumMonoid`,
+`LWSExecutionMonoid`, `LogAddExpMonoid`, `LSEExecutionMonoid`, and `AffineLWS*`
+use tile-local `rename_axis` + triangular `reduce_max`/`contract` (`ct.mma`)
+with zero serial scatter loops. Furthermore, the LGP accumulators of `Affine`,
+`AffineLWS`, `LogWeightedSum`, and `LogSumExp` use unnormalized
+`LogScaledSumMonoid` (since every `finalize` algebraically cancels the
+normalizer $Z$), removing all `log` and division from backward accumulation.
+Custom monoids should only override `lower_scan` when they can emit an
+equivalent tensor program; naming an opaque monoid-specific operation is not
+considered a lowering.
 
 `FoldAlgebra` then owns only `Phi: S -> E`, `Psi: E -> S`,
 `embed: E x S* -> A`, and `finalize`. Its `semantic` and `execution`
@@ -1244,8 +1265,19 @@ Implemented:
 - lazy elementwise broadcasting;
 - casts, reductions, and binary contractions;
 - contraction-axis partitioning and implementation hints;
-- `@record` carrier definitions, `@fold` operator construction, `PrecisionPolicy`,
-  `jit_fold` shape-polymorphic compilation, and `verify_algebra` law testing;
+- `@record` carrier definitions, `@fold` / `@scan` / `@scan_fold` operator
+  construction, `PrecisionPolicy`, `jit_fold` shape-polymorphic compilation,
+  and `verify_algebra` law testing (covering fold-LGP, scan-LGP, and forward/
+  reverse `lower_scan` equivalence);
+- tile-local axis aliasing (`rename_axis` / `axis_aliases`) and `uint32`
+  modular arithmetic (`LogPolarComplexProduct`);
+- unnormalized `LogScaledSumMonoid` LGP accumulators and SSD-style triangular
+  `ct.mma` `lower_scan` across `Affine`, `AffineLWS`, `LogWeightedSum`, and
+  `LogSumExp`;
+- first-class differentiable `@scan` (`ScanProgram`, chunked forward + LGP
+  reverse suffix-scan backward with $O(R / T_R)$ checkpointing) and SRAM-fused
+  `@scan_fold` (`ScanFoldProgram`, dual-LGP backward keeping wide `(B, N, R, D)`
+  states strictly in SRAM) on Reference and CuTile GPU;
 - flat structured values for individual algebras and recursive composite
   values for algebra constructions;
 - independently structured semantic and execution monoids and an accumulator
@@ -1287,9 +1319,11 @@ Implemented:
 
 Not implemented yet:
 
+- multi-operator DAG fusion and joint memory/recompute planning (which can
+  generalize `ScanFold` and enable cross-operator fusion);
+- multi-device / distributed collective scheduling over `PrimitivePlan`;
+- CPU backend lowering for `@scan` and `@scan_fold`;
 - VJP rules beyond the current bounded tensor-IR subset;
-- accumulator suffix scans for differentiable scans;
-- additional global/algebra-aware optimization passes;
 - automatic inference of optimized fold-accumulate lowerings beyond supplied
   monoid specializations;
 - explicit carrier ordering/merge capabilities, including compensated sums;

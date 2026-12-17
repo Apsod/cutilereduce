@@ -1,25 +1,27 @@
 # `cutilereduce`
 
-You describe **what** a fold computes — its inputs, a map, and an algebra — and
-the compiler decides **how**: backward, tiling, loops, kernel boundaries,
-storage, and write strategy. Correctness comes from the algebra's laws;
-performance from the planner and backend.
+You describe **what** a fold, scan, or fused scan-fold computes — its inputs,
+maps, and algebra(s) — and the compiler decides **how**: backward, tiling,
+loops, kernel boundaries, storage, and write strategy. Correctness comes from
+the algebra's laws; performance from the planner and backend.
 
 Design rationale and longer worked examples are in [DESIGN.md](DESIGN.md);
 analytical planning and tuning details are in [PLANNING.md](PLANNING.md).
 
-**Scope:** folds, commutative and non-commutative, with forward and backward,
-written in the named-axis DSL. User-facing scans, multi-device folds, and
-order-sensitive numerics are out of scope for now.
+**Scope:** commutative and non-commutative folds (`@fold`), differentiable
+inclusive scans (`@scan`), and SRAM-fused scan-folds (`@scan_fold`), with
+forward and reverse-mode LGP backward written in the named-axis DSL.
+Multi-operator DAG planning, multi-device execution, and order-sensitive
+numerics remain future milestones.
 
 ## What you write
 
 | Piece | Form | Meaning |
 |---|---|---|
-| `FoldSpec` | `inputs={name: TensorSpec(axes, dtype)}`, `batch_axes`, `fold_axes`, optional `inner_axes` | Axes express *dependence*, not layout. `fold_axes` are eliminated by the algebra; `.shape_polynomial()` summarizes the problem domain. |
-| `map` (`to_factor`) | `(inputs) -> S` or `FoldFactor(value, where=mask)` | One logical interaction in the scoped tensor DSL. A masked factor *is* the semantic identity (zero cotangent). |
+| `FoldSpec` / `ScanSpec` / `ScanFoldSpec` | `inputs={name: TensorSpec(axes, dtype)}`, `batch_axes`, `fold_axes` / `scan_axis`, optional `inner_axes` | Axes express *dependence*, not layout. `fold_axes` are eliminated by the fold algebra; `scan_axis` is scanned in order (`ScanFoldSpec` fuses a scan along `scan_axis` with a commutative fold along `fold_axis`). `.shape_polynomial()` summarizes the problem domain. |
+| `map` (`to_factor` / `to_scan_factor` / `to_fold_factor`) | `(inputs) -> S` (or `(inputs, scan_state) -> F` in `ScanFold`), optional `FoldFactor(value, where=mask)` | One logical interaction in the scoped tensor DSL. A masked factor *is* the semantic identity (zero cotangent). |
 | `read` (`to_output`) | `(S) -> O` (default identity; bare `TensorValue` returns auto-wrap) | What the caller observes. Unobserved fields are pruned from backward. |
-| `algebra` | built-in (`Add`, `LogSumExp`, `LogWeightedSum`, `Affine`, `AffineLWS`, `Product(...)`) or a custom `FoldAlgebra` | How factors combine. |
+| `algebra` | built-in (`Add`, `LogSumExp`, `LogWeightedSum`, `LogScaledSumMonoid`, `LogPolarComplexProduct`, `Affine`, `AffineLWS`, `Product(...)`) or a custom `FoldAlgebra` | How factors combine. |
 | `precision` | optional `PrecisionPolicy(...)` | Explicit contraction operand/accumulator dtypes and rounding policy, kept orthogonal to algebra semantics. |
 
 ```python
@@ -96,9 +98,9 @@ axis they do not eliminate, and never see batch axes, tiles, or the map.
 
 | Stage | Package | In → Out | Owns | Never |
 |---|---|---|---|---|
-| Trace | `compiler` | `FoldOperator` → `FoldProgram` | Symbolic regions (`map_fold`, `project_output`, `embed_output_vjp`, `map_finalize_map_vjp`), map VJPs, commutativity facts | Sizes, target, storage |
-| Optimize | `ir` | `TensorProgram` → `TensorProgram` / `RegionPlan` | Simplification (including chained scalar constant-multiply folding), DCE, contraction discovery/views (`ContractionPlan`), `PrecisionPolicy`, tile-mask guards (`TileMaskGuard`), target-neutral `InnerAxisPlan` / `ChunkedFrontierPlan` decompositions, and intra-tile fusion/liveness/buffer reuse (`RegionPlan`) | Materialization beyond declared outputs |
-| Plan | `planning` | `FoldProgram` → `ScheduleSpace` / `PrimitivePlan` | Hardware-independent templates and the canonical primitive stage vocabulary (`MapStage`, `FoldStage`, `MapFoldStage`, `ScanStage`, `MapScanStage`, `ChunkedFrontierStage`), owner/loop partitions, resident vs streamed inputs, store vs atomic commits | Blocks, warps, threads, SIMD |
+| Trace | `compiler` | `FoldOperator` / `ScanOperator` / `ScanFoldOperator` → `*Program` | Symbolic regions (fold, scan, and dual-LGP scan-fold regions), map VJPs, commutativity facts | Sizes, target, storage |
+| Optimize | `ir` | `TensorProgram` → `TensorProgram` / `RegionPlan` | Simplification, DCE, tile-local axis aliasing (`rename_axis`), contraction discovery/views (`ContractionPlan`), `PrecisionPolicy`, tile-mask guards (`TileMaskGuard`), target-neutral `InnerAxisPlan` / `ChunkedFrontierPlan` decompositions, and intra-tile fusion/liveness/buffer reuse (`RegionPlan`) | Materialization beyond declared outputs |
+| Plan | `planning` | `*Program` → `ScheduleSpace` / `PrimitivePlan` | Hardware-independent templates and the canonical primitive stage vocabulary (`MapStage`, `FoldStage`, `MapFoldStage`, `ScanStage`, `MapScanStage`, `ChunkedFrontierStage`), scan & scan-fold planners (`planning/scan.py`, `planning/scan_fold.py`), owner/loop partitions, resident vs streamed inputs, store vs atomic commits | Blocks, warps, threads, SIMD |
 | Specialize | `backends/<t>` | template + sizes + target → `Implementation` | Concrete tiles, program counts, buffers, `PrimitivePlan` lowering, selection | Semantics or algebra |
 | Emit / run | `backends/<t>` | `Implementation` → callable | Codegen, compilation, launch, autograd binding | Silent fallbacks |
 
@@ -119,12 +121,14 @@ axis they do not eliminate, and never see batch axes, tiles, or the map.
 
 ## Public surface
 
-The top-level module exports operator/algebra authoring (`@fold`, `@record`,
-`FoldSpec`, `PrecisionPolicy`, `verify_algebra`), core scoped tensor DSL types,
-`CpuBackend` / `CpuTarget`, `CuTileBackend` / `CuTileTarget`, and
-`analyze` / `compile` / `jit_fold` / `tune`. Compilation selects analytically;
-tuning is explicit. Both return autograd-compatible execution when backward is
-requested and supported.
+The top-level module exports operator/algebra authoring (`@fold`, `@scan`,
+`@scan_fold`, `@record`, `FoldSpec`, `ScanSpec`, `ScanFoldSpec`,
+`PrecisionPolicy`, `verify_algebra`), core scoped tensor DSL types,
+`CpuBackend` / `CpuTarget`, `CuTileBackend` / `CuTileTarget`, and unified
+`analyze` / `compile` / `jit_fold` / `tune` entry points (dispatching across
+`FoldOperator`, `ScanOperator`, and `ScanFoldOperator`). Compilation selects
+analytically; tuning is explicit. Both return autograd-compatible execution when
+backward is requested and supported.
 
 Inspection and overrides live in their owning packages: `planning.analysis` for
 candidates/reports, `planning.driver` for report selection/tuning,
@@ -149,11 +153,15 @@ pruning, empirical CPU/cuTile tuning, and saved concrete decisions. See
 | Forward: inner-axis K-tiling & 2-stage chunked-frontier | ✓ | ✗ | ✓ |
 | Backward: prefix-free (single-kernel & 2-stage chunked-frontier) | ✓ | ✓ (single-kernel) | ✓ |
 | Backward: prefix-dependent (`MapScanStage`) | ✓ | ✓ | ✓ |
-| Launch + autograd runtime + stagewise tuning | — | ✓ | ✓ |
+| Differentiable `Scan` (`@scan`, forward + LGP suffix-scan backward) | ✓ | ✗ | ✓ |
+| Fused `ScanFold` (`@scan_fold`, SRAM wide state + dual-LGP backward) | ✓ | ✗ | ✓ |
+| Vectorized `lower_scan` (`rename_axis` + triangular `ct.mma` / `cumsum`) | ✓ | ✓ | ✓ |
+| Launch + autograd runtime + tuning | — | ✓ (folds) | ✓ |
 
-Not yet supported: VJPs outside the current DSL subset; automatic derivation
-of fused fold-accumulate updates; numerical rewrite policies (strict order,
-compensated sums); a single target-generic compile entry point.
+Not yet supported: multi-operator DAG fusion/planning; multi-device distributed
+scheduling; CPU codegen for `@scan` / `@scan_fold`; VJPs outside the current
+DSL subset; automatic derivation of fused fold-accumulate updates; numerical
+rewrite policies (strict order, compensated sums).
 
 ### Extension contracts
 
@@ -179,8 +187,8 @@ estimator assumptions and scheduling capabilities. `ExecutionTarget` in
 `planning.target` is a low-level tile-binding capability record, with no cost
 hooks or selection methods.
 
-Distributed execution and user-facing scans remain outside this milestone.
+Multi-operator DAG planning and distributed execution remain future milestones.
 Scope names and dependency/ownership accounting can support hierarchical
 placement later; they do not imply an implemented cluster/node/device scheduler.
-CuTile GPU execution, stagewise tuning, and FP32-checked accuracy are verified
-on RTX 5080 (`sm_120`); see [benchmarks/experimental_cutile/rtx5080/report.md](../../benchmarks/experimental_cutile/rtx5080/report.md).
+CuTile GPU execution, stagewise tuning, scans, fused scan-folds, and accuracy
+are verified on RTX 5080 (`sm_120`); see [benchmarks/experimental_cutile/rtx5080/report.md](../../benchmarks/experimental_cutile/rtx5080/report.md).

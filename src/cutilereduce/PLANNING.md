@@ -431,3 +431,32 @@ unit; current composition deliberately supports sequential execution only.
 Saved version-2 plans additionally record selected stage keys, interfaces,
 parameters, individual measurements and tuning mode. The combined concrete
 candidate remains available for existing reload/compilation APIs.
+
+## Differentiable `Scan` and Fused `ScanFold` Planning
+
+`api.analyze`, `api.compile`, and `api.tune` dispatch transparently across
+`FoldOperator`, `ScanOperator` (`planning/scan.py`), and `ScanFoldOperator`
+(`planning/scan_fold.py`), reusing the same `BackendModel` / `CuTileCostModel`
+analytical target and `PrimitivePlan` stage vocabulary:
+
+- **`ScanOperator` (`ScanCandidate`, `tile.<batch>`, `tile.<scan_axis>`):**
+  - Lowers to a canonical 3-stage forward `PrimitivePlan` (`MapFoldStage` chunk
+    partials → `ScanStage` exclusive chunk prefixes saved as $O(R / T_R)$
+    checkpoints → `MapScanStage` local inclusive scan + projection) and 3-stage
+    LGP backward (`MapFoldStage` embedded `A` partials → reverse `ScanStage`
+    suffix accumulators → `MapScanStage` local suffix scan + `finalize`).
+  - `evaluate_scan_candidate` enforces SMEM residency bounds (checking numeric
+    exact `numbers.Real` / symbolic expressions) and evaluates work, traffic,
+    and saved checkpoint bytes using `target.region_analyzer` (`analyze_cutile_region`
+    automatically resolves `rename_axis` aliases to root tile extents so
+    SSD-style triangular `ct.mma` scans receive accurate MMA efficiency costing).
+- **`ScanFoldOperator` (`ScanFoldCandidate`, `tile.<batch>`, `tile.<fold_axis>`, `tile.<scan_axis>`):**
+  - Lowers to a 4-stage forward / 4-stage backward `PrimitivePlan` (`scan_partial_fold`
+    → `scan_partials` → `scan_fold_inner` → `fold_partials_project` in forward;
+    `embed_fold_vjp` → `embed_scan_fold_partials` → `suffix_scan_partials` →
+    `finalize_scan_fold_vjp` in backward) so the wide `(B, N, R, D)` scan state
+    and scan accumulator stay strictly tile-local in SRAM and never materialize
+    in HBM.
+  - Exposes `saved_checkpoint_bytes` on `CompiledCuTileScanFold` and supports
+    analytical ranking (`analyze_scan_fold`), zero-tuning compilation
+    (`compile_scan_fold`), and empirical top-k tuning (`tune_scan_fold`).

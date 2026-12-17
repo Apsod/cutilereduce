@@ -1,8 +1,9 @@
 # CuTile RTX 5080 Benchmark Report
 
-Measured on **2026-12-15** on an **NVIDIA GeForce RTX 5080** (`sm_120`, 84 SMs,
+Measured on **2026-12-15** (commutative folds) and **2026-12-17** (scans and
+fused scan-folds) on an **NVIDIA GeForce RTX 5080** (`sm_120`, 84 SMs,
 16 GB VRAM, 64 MB L2, 102,400 B SMEM/SM) with Python 3.13.7, PyTorch
-`2.10.0+cu128`, and `cuda-tile==1.8.1`.
+`2.10.0+cu130`, and `cuda-tile==1.8.1` (`tileiras 13.2`).
 
 ## Methodology
 
@@ -103,3 +104,56 @@ forward, backward, and total).
    - Tightening `k_outer` loop bounds in `backward_frontier=2` Stage 2 for causal masks (currently `if guard2:` inside the full chunk loop).
    - Fusing `LogWeightedSum` rescaling into `ct.mma(..., acc)` in forward Stage 2 to halve accumulator register pressure on wide `dv`.
    - Sweeping CuTile compiler hints (`occupancy`, `num_ctas`) via `cuda.tile.tune.exhaustive_search(..., hints_fn=...)` on shortlisted kernels.
+
+---
+
+## Differentiable Scans & Fused Scan-Fold (`2026-12-17`)
+
+Measured on the same RTX 5080 (`sm_120`, FP32 inputs and accumulators, CUDA-event
+timing over 20 steady-state iterations after 5 warmups, accuracy verified against
+PyTorch references) using first-class `@scan` and `@scan_fold` operators with
+SSD-style vectorized `lower_scan` (`rename_axis` + triangular `ct.mma`) and
+unnormalized `LogScaledSumMonoid` LGP accumulators.
+
+### Fused Mamba-Style Scan-Fold (`Affine × Add`) vs. PyTorch Chunked-SSD
+
+Compares CutileReduce's fused `ScanFoldOperator` (wide `(B, N, R, D)` scan state
+and backward accumulator stay strictly tile-local in SRAM; only chunk-boundary
+checkpoints hit HBM) against a PyTorch chunked-SSD baseline (`matmul(L, u)`
+compiled with `torch.compile` and eager):
+
+| Shape `(B, N, R, D)` | Wide State | Saved HBM | CuTile Serial Scan (`tot`, ms) | **CuTile Vectorized (`fwd / bwd / tot`, ms)** | PyTorch `compile` SSD (ms / Peak VRAM) | PyTorch Eager (ms) | Vectorized vs. `compile` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `8×128×512×16` | `32.0 MB` | `2.38 MB` (`13.5×`) | `0.875` | **`0.242 / 0.356 / 0.599`** *(0.412 in example)* | `1.291` (`237.8 MB`) | `11.488` | **`2.16×` faster**, `15.5×` less VRAM |
+| `8×128×1024×32` | `128.0 MB` | `9.25 MB` (`13.8×`) | `5.367` | **`0.663 / 1.149 / 1.812`** | `4.299` (`667.0 MB`) | `15.562` | **`2.37×` faster**, `17.9×` less VRAM |
+| `4×256×2048×16` | `128.0 MB` | `9.00 MB` (`14.2×`) | `2.791` | **`0.687 / 1.043 / 1.730`** | `6.213` (`945.6 MB`) | `25.318` | **`3.59×` faster**, `16.0×` less VRAM |
+
+**Per-kernel profile on `8×128×1024×32` (`tile.b=1, tile.n=4, tile.r=16`):**
+
+| Stage | Serial `ct.where` Fallback (ms) | Vectorized `lower_scan` + `LogScaledSumMonoid` (ms) | Speedup |
+| :--- | ---: | ---: | ---: |
+| `scan_partial_fold` | `0.196` | `0.202` | `0.97×` |
+| `scan_partials` | `0.025` | `0.016` | `1.56×` |
+| `scan_fold_inner` | `0.331` | `0.342` | `0.97×` |
+| `fold_partials_project` | `0.026` | `0.010` | `2.60×` |
+| `embed_fold_vjp` | `0.015` | `0.001` | `15.0×` |
+| `embed_scan_fold_partials` | `0.255` | `0.234` | `1.09×` |
+| `suffix_scan_partials` | `0.035` | `0.019` | `1.84×` |
+| **`finalize_scan_fold_vjp`** | **`4.542`** | **`0.910`** | **`4.99×`** |
+
+Replacing the dual serial `ct.where` loops and per-step `log`/division in `A_S`
+with `rename_axis` + triangular `ct.mma` + `LogScaledSumMonoid` cut the
+dominant `finalize_scan_fold_vjp` kernel by **5.0×** without modifying
+`ScanFoldOperator` or its codegen.
+
+### Nonlinear Scan-Fold (`AffineLWS × LogWeightedSum`) & Standalone `Scan`
+
+Because `AffineLWS` combines log-weighted softmax states nonlinearly across time
+and folds them nonlinearly across `N`, it has no linear-SSM matmul shortcut in
+PyTorch; CutileReduce fuses both log-space carriers in SRAM:
+
+| Workload | Shape | CuTile (`fwd / bwd / tot`, ms) | PyTorch Online Recurrence (ms) | Speedup / Memory |
+| :--- | :--- | ---: | ---: | :--- |
+| `AffineLWS × LogWeightedSum` | `4×64×256×16` | **`0.152 / 0.401 / 0.553`** | `135.863` (`16.1 MB`) | **`246×` faster** (`10.9×` checkpoint reduction) |
+| `AffineLWS × LogWeightedSum` | `4×128×512×16` | **`0.282 / 0.536 / 0.819`** | `270.979` (`63.7 MB`) | **`331×` faster** (`6.5×` less VRAM) |
+| Standalone `Affine` `@scan` | `B=32, R=512, D=32` | **`0.066` tot** (`tile.b=2, tile.r=32`) | — | `32×` smaller saved state vs. full `E[B, R, D]` |
